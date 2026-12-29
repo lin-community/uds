@@ -1,0 +1,813 @@
+//! Comprehensive verification suite for `uds` (ISO-TP + UDS + Safety Policy Lock + OBD-II over `can`).
+
+@file:When(BuildTarget.IS_TEST)
+
+import can
+import std.testing
+
+fun NextRng(var state: U64) -> U64 {
+	var x = state
+	x = x ^ (x << 13u64)
+	x = x ^ (x >> 7u64)
+	x = x ^ (x << 17u64)
+	state = x
+	x
+}
+
+/// Pumps CAN frames bidirectionally between two ISO-TP endpoints until both are idle or step limit reached.
+fun PumpIsoTp(
+	var a: IsoTpEndpoint,
+	var b: IsoTpEndpoint,
+	var nowMs: U64,
+	stepMs: U64,
+	maxSteps: I64,
+) -> I64 ! UdsError {
+	var delivered: I64 = 0
+	var step: I64 = 0
+	for step < maxSteps {
+		var moved = false
+		match a.PollTx(nowMs) {
+			.Some(fr) => {
+				moved = true
+				delivered += 1
+				match b.OnCanFrame(fr, nowMs) {
+					.Ok(_) => {}
+					.Err(e) => return .Err(e)
+				}
+			}
+			.None => {}
+		}
+		match b.PollTx(nowMs) {
+			.Some(fr) => {
+				moved = true
+				delivered += 1
+				match a.OnCanFrame(fr, nowMs) {
+					.Ok(_) => {}
+					.Err(e) => return .Err(e)
+				}
+			}
+			.None => {}
+		}
+		if !moved {
+			if a.txState == .Idle && b.txState == .Idle {
+				break
+			}
+		}
+		nowMs += stepMs
+		step += 1
+	}
+	.Ok(delivered)
+}
+
+@Test
+fun TestIsoTpClassicMultiFrameBlockSizeAndStMin(t: ^testing.Test) {
+	let testerCfg = IsoTpConfig{
+		txId: 0x7E0u32
+		rxId: 0x7E8u32
+		extended: false
+		fd: false
+		txDl: 8u8
+		padFrames: true
+		rxBlockSize: 4u8
+		rxStMin: 5u8
+	}
+	let ecuCfg = IsoTpConfig{
+		txId: 0x7E8u32
+		rxId: 0x7E0u32
+		extended: false
+		fd: false
+		txDl: 8u8
+		padFrames: true
+		rxBlockSize: 4u8
+		rxStMin: 5u8
+	}
+	var tester = match IsoTpEndpoint.New(testerCfg) {
+		.Ok(e) => e
+		.Err(_) => {
+			t.Fail("tester New failed")
+			return
+		}
+	}
+	var ecu = match IsoTpEndpoint.New(ecuCfg) {
+		.Ok(e) => e
+		.Err(_) => {
+			t.Fail("ecu New failed")
+			return
+		}
+	}
+
+	// 1. Single Frame (5 bytes)
+	let sfPay = b"HELLO"
+	_ = tester.StartSend(sfPay, 0u64)
+	var now: U64 = 0u64
+	let nSf = match PumpIsoTp(var tester, var ecu, var now, 1u64, 16) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("SF pump failed: " + e.message)
+			return
+		}
+	}
+	t.Assert(nSf == 1, "SF takes 1 CAN frame")
+	var rxOut: Array[U8, 4608] = Array.Zero()
+	match ecu.TakeRxMessage(var rxOut) {
+		.Some(len) => {
+			t.Assert(len == 5 && rxOut[0] == b'H' && rxOut[4] == b'O', "SF payload matches")
+		}
+		.None => t.Fail("missing SF rx")
+	}
+
+	// 2. Classic CAN multi-frame (250 bytes -> wraps mod-16 CF sequence counter twice, exercises BS=4 + STmin=5ms!)
+	var bigPay: Array[U8, 250] = Array.Zero()
+	var i: I64 = 0
+	for i < 250 {
+		bigPay[i] = (i * 19 + 7 & 0xFF) as U8
+		i += 1
+	}
+	_ = tester.StartSend(bigPay.AsSlice(), now)
+	let framesMoved = match PumpIsoTp(var tester, var ecu, var now, 5u64, 200) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("multi-frame pump failed: " + e.message)
+			return
+		}
+	}
+	// 1 FF (6B) + 35 CF (35*7=245B >= 244B) + 9 FC frames (every 4 CFs) = 45 frames
+	t.Assert(framesMoved >= 40, "multi-frame transferred with periodic FC frames")
+	match ecu.TakeRxMessage(var rxOut) {
+		.Some(len) => {
+			t.Assert(len == 250, "250B reassembled length")
+			var k: I64 = 0
+			for k < 250 {
+				t.Assert(rxOut[k] == bigPay[k], "250B byte match")
+				k += 1
+			}
+		}
+		.None => t.Fail("missing 250B rx")
+	}
+}
+
+@Test
+fun TestIsoTpCanFdAndExtended32BitFirstFrame(t: ^testing.Test) {
+	// 1. CAN-FD 64B Single Frame (32B) and Multi-Frame (512B)
+	let fdTesterCfg = IsoTpConfig{
+		txId: 0x18DA10F1u32
+		rxId: 0x18DAF110u32
+		extended: true
+		fd: true
+		txDl: 64u8
+		padFrames: true
+		maxBufferLen: ISOTP_DEFAULT_MAX_LEN
+		rxBlockSize: 0u8
+		rxStMin: 0u8
+	}
+	let fdEcuCfg = IsoTpConfig{
+		txId: 0x18DAF110u32
+		rxId: 0x18DA10F1u32
+		extended: true
+		fd: true
+		txDl: 64u8
+		padFrames: true
+		maxBufferLen: ISOTP_DEFAULT_MAX_LEN
+		rxBlockSize: 0u8
+		rxStMin: 0u8
+	}
+	var tester = match IsoTpEndpoint.New(fdTesterCfg) {
+		.Ok(e) => e
+		.Err(_) => return
+	}
+	var ecu = match IsoTpEndpoint.New(fdEcuCfg) {
+		.Ok(e) => e
+		.Err(_) => return
+	}
+
+	// CAN-FD Single Frame of 32 bytes (fits in 1 CAN-FD 64B frame!)
+	var fd32: Array[U8, 32] = Array.Zero()
+	var i: I64 = 0
+	for i < 32 {
+		fd32[i] = (0x30 + i) as U8
+		i += 1
+	}
+	var now: U64 = 0u64
+	_ = tester.StartSend(fd32.AsSlice(), now)
+	let nFdSf = match PumpIsoTp(var tester, var ecu, var now, 1u64, 10) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("FD SF failed: " + e.message)
+			return
+		}
+	}
+	t.Assert(nFdSf == 1, "32B CAN-FD SF uses 1 frame")
+	var rxOut: Array[U8, 4608] = Array.Zero()
+	match ecu.TakeRxMessage(var rxOut) {
+		.Some(len) => t.Assert(len == 32 && rxOut[0] == 0x30u8 && rxOut[31] == 0x4Fu8, "FD SF 32B intact")
+		.None => t.Fail("missing FD SF rx")
+	}
+
+	// CAN-FD Multi-Frame of 512 bytes
+	var fd512: Array[U8, 512] = Array.Zero()
+	i = 0
+	for i < 512 {
+		fd512[i] = (i * 13 + 3 & 0xFF) as U8
+		i += 1
+	}
+	_ = tester.StartSend(fd512.AsSlice(), now)
+	_ = match PumpIsoTp(var tester, var ecu, var now, 1u64, 40) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("FD 512B failed: " + e.message)
+			return
+		}
+	}
+	match ecu.TakeRxMessage(var rxOut) {
+		.Some(len) => {
+			t.Assert(len == 512, "FD 512B len")
+			var k: I64 = 0
+			for k < 512 {
+				t.Assert(rxOut[k] == fd512[k], "FD 512B byte match")
+				k += 1
+			}
+		}
+		.None => t.Fail("missing FD 512B rx")
+	}
+
+	// 2. 32-bit Extended First Frame (4200 bytes):
+	//    (a) Rejected by default 4095B receiver with FC(Overflow)!
+	var extTxCfg = fdTesterCfg
+	extTxCfg.maxBufferLen = 4608
+	var extTester = match IsoTpEndpoint.New(extTxCfg) {
+		.Ok(e) => e
+		.Err(_) => return
+	}
+	var payload4200: Array[U8, 4200] = Array.Zero()
+	i = 0
+	for i < 4200 {
+		payload4200[i] = (i * 7 + 1 & 0xFF) as U8
+		i += 1
+	}
+	_ = extTester.StartSend(payload4200.AsSlice(), 100u64)
+	let extFf = match extTester.PollTx(100u64) {
+		.Some(fr) => fr
+		.None => {
+			t.Fail("missing extended FF")
+			return
+		}
+	}
+	t.Assert(extFf.data[0] == 0x10u8 && extFf.data[1] == 0x00u8, "32-bit extended FF header 0x10 0x00")
+	match ecu.OnCanFrame(extFf, 100u64) {
+		.Err(e) => t.Assert(e.kind == .PayloadTooLong, "4095B default cap rejects 4200B FF")
+		.Ok(_) => t.Fail("should reject 4200B under default 4095B cap")
+	}
+	// Receiver queued FC(Overflow) -> feed back to sender -> sender aborts with FlowControlOverflow
+	let ovflwFc = match ecu.PollTx(100u64) {
+		.Some(fr) => fr
+		.None => {
+			t.Fail("receiver should emit FC(Overflow)")
+			return
+		}
+	}
+	t.Assert(ovflwFc.data[0] == 0x32u8, "FC.OVFLW PCI = 0x32")
+	match extTester.OnCanFrame(ovflwFc, 105u64) {
+		.Err(e) => t.Assert(e.kind == .FlowControlOverflow, "sender aborts on FC.OVFLW")
+		.Ok(_) => t.Fail("sender should abort on FC.OVFLW")
+	}
+
+	//    (b) Succeeds end-to-end when receiver also opts into 4608B buffer cap!
+	var extRxCfg = fdEcuCfg
+	extRxCfg.maxBufferLen = 4608
+	var extEcu = match IsoTpEndpoint.New(extRxCfg) {
+		.Ok(e) => e
+		.Err(_) => return
+	}
+	_ = extTester.StartSend(payload4200.AsSlice(), 200u64)
+	var extNow: U64 = 200u64
+	_ = match PumpIsoTp(var extTester, var extEcu, var extNow, 1u64, 200) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("extended 4200B transfer failed: " + e.message)
+			return
+		}
+	}
+	match extEcu.TakeRxMessage(var rxOut) {
+		.Some(len) => {
+			t.Assert(
+				len == 4200 && rxOut[0] == payload4200[0] && rxOut[4199] == payload4200[4199],
+				"4200B extended FF E2E match",
+			)
+		}
+		.None => t.Fail("missing 4200B rx")
+	}
+}
+
+@Test
+fun TestIsoTpSequenceMismatchWaitAndTimeouts(t: ^testing.Test) {
+	let cfgA = IsoTpConfig{
+		txId: 0x7E0u32
+		rxId: 0x7E8u32
+		maxWaitFrames: 2u8
+		nBsTimeoutMs: 500u64
+		nCrTimeoutMs: 500u64
+	}
+	let cfgB = IsoTpConfig{
+		txId: 0x7E8u32
+		rxId: 0x7E0u32
+		maxWaitFrames: 2u8
+		nBsTimeoutMs: 500u64
+		nCrTimeoutMs: 500u64
+	}
+	var a = match IsoTpEndpoint.New(cfgA) {
+		.Ok(e) => e
+		.Err(_) => return
+	}
+	var b = match IsoTpEndpoint.New(cfgB) {
+		.Ok(e) => e
+		.Err(_) => return
+	}
+
+	// Sequence mismatch abort
+	let msg = b"0123456789ABCDEFGHIJ"
+	_ = a.StartSend(msg, 0u64)
+	let ff = match a.PollTx(0u64) {
+		.Some(f) => f
+		.None => return
+	}
+	_ = b.OnCanFrame(ff, 0u64)
+	let fc = match b.PollTx(0u64) {
+		.Some(f) => f
+		.None => return
+	}
+	_ = a.OnCanFrame(fc, 1u64)
+	var cf1 = match a.PollTx(1u64) {
+		.Some(f) => f
+		.None => return
+	}
+	// Corrupt SN from 1 to 2
+	cf1.data[0] = 0x22u8
+	match b.OnCanFrame(cf1, 2u64) {
+		.Err(e) => t.Assert(e.kind == .SequenceMismatch, "CF sequence mismatch caught")
+		.Ok(_) => t.Fail("expected SequenceMismatch")
+	}
+	t.Assert(b.rxState == .Idle, "RX reset to Idle on SN mismatch")
+
+	// FC.Wait limit exceeded
+	a.Reset()
+	_ = a.StartSend(msg, 100u64)
+	_ = a.PollTx(100u64)
+	let waitFc = match EncodeFlowControlFrame(0x7E8u32, false, false, FC_WAIT, 0u8, 0u8, true, 0xCCu8) {
+		.Ok(f) => f
+		.Err(_) => return
+	}
+	_ = match a.OnCanFrame(waitFc, 110u64) {
+		.Ok(_) => {}
+		.Err(_) => t.Fail("wait 1 should succeed")
+	}
+	_ = match a.OnCanFrame(waitFc, 120u64) {
+		.Ok(_) => {}
+		.Err(_) => t.Fail("wait 2 should succeed")
+	}
+	match a.OnCanFrame(waitFc, 130u64) {
+		.Err(e) => t.Assert(e.kind == .FlowControlWaitExceeded, "wait 3 exceeds maxWaitFrames=2")
+		.Ok(_) => t.Fail("expected FlowControlWaitExceeded")
+	}
+
+	// N_Bs timeout on sender
+	a.Reset()
+	_ = a.StartSend(msg, 1000u64)
+	_ = a.PollTx(1000u64)
+	match a.Tick(1600u64) {
+		.Err(e) => t.Assert(e.kind == .Timeout, "N_Bs timeout caught")
+		.Ok(_) => t.Fail("expected N_Bs Timeout")
+	}
+
+	// N_Cr timeout on receiver
+	b.Reset()
+	_ = b.OnCanFrame(ff, 2000u64)
+	match b.Tick(2600u64) {
+		.Err(e) => t.Assert(e.kind == .Timeout, "N_Cr timeout caught")
+		.Ok(_) => t.Fail("expected N_Cr Timeout")
+	}
+
+	// STmin decoding checks
+	match DecodeStMinMicros(0x0Au8) {
+		.Ok(us) => t.Assert(us == 10000u64, "10ms = 10000us")
+		.Err(_) => t.Fail("DecodeStMinMicros 10ms failed")
+	}
+	match DecodeStMinMicros(0xF5u8) {
+		.Ok(us) => t.Assert(us == 500u64, "0xF5 = 500us")
+		.Err(_) => t.Fail("DecodeStMinMicros 500us failed")
+	}
+	match DecodeStMinMicros(0x80u8) {
+		.Err(e) => t.Assert(e.kind == .InvalidPci, "reserved STmin rejected")
+		.Ok(_) => t.Fail("expected InvalidPci for reserved STmin")
+	}
+}
+
+@Test
+fun TestUdsEndToEndOverIsoTpAndSafetyPolicyLock(t: ^testing.Test) {
+	var server = UdsServer.NewReadOnly()
+	_ = server.SetDid(0xF190u16, b"1HGCM82633A004352")
+	_ = server.SetDid(0xF18Cu16, b"ECU-SERIAL-0001-2026-VERIFIED")
+	_ = server.AddDtc(0x030100u32, 0x09u8)
+	_ = server.AddDtc(0x042000u32, 0x28u8)
+
+	var testerIso = match IsoTpEndpoint.New(IsoTpConfig{ txId: 0x7E0u32; rxId: 0x7E8u32 }) {
+		.Ok(e) => e
+		.Err(_) => return
+	}
+	var ecuIso = match IsoTpEndpoint.New(IsoTpConfig{ txId: 0x7E8u32; rxId: 0x7E0u32 }) {
+		.Ok(e) => e
+		.Err(_) => return
+	}
+
+	var reqBuf: Array[U8, 4608] = Array.Zero()
+	var ecuRx: Array[U8, 4608] = Array.Zero()
+	var ecuResp: Array[U8, 4608] = Array.Zero()
+	var testerRx: Array[U8, 4608] = Array.Zero()
+	var now: U64 = 0u64
+	let roPolicy = DiagnosticPolicy.ReadOnly()
+
+	// 1. DiagnosticSessionControl -> Extended (0x03) over ISO-TP
+	let sReqLen = match EncodeDiagnosticSessionControl(roPolicy, SESSION_EXTENDED, false, var reqBuf) {
+		.Ok(n) => n
+		.Err(_) => {
+			t.Fail("encode 0x10 failed")
+			return
+		}
+	}
+	_ = testerIso.StartSend(reqBuf.AsSlice()[0..sReqLen], now)
+	_ = PumpIsoTp(var testerIso, var ecuIso, var now, 1u64, 16)
+	let rLen1 = match ecuIso.TakeRxMessage(var ecuRx) {
+		.Some(n) => n
+		.None => return
+	}
+	let respLen1 = server.HandleRequest(ecuRx.AsSlice()[0..rLen1], var ecuResp)
+	_ = ecuIso.StartSend(ecuResp.AsSlice()[0..respLen1], now)
+	_ = PumpIsoTp(var ecuIso, var testerIso, var now, 1u64, 16)
+	let tLen1 = match testerIso.TakeRxMessage(var testerRx) {
+		.Some(n) => n
+		.None => return
+	}
+	match DecodeDiagnosticSessionControlResponse(testerRx.AsSlice()[0..tLen1]) {
+		.Ok(s) => t.Assert(s.session == SESSION_EXTENDED && s.p2Ms == 50u16, "0x10 Extended response")
+		.Err(e) => t.Fail("decode 0x50 failed: " + e.message)
+	}
+
+	// 2. ReadDataByIdentifier (0x22) -> 29-byte DID transferred via multi-frame ISO-TP!
+	let didReqLen = match EncodeReadDataById(roPolicy, 0xF18Cu16, var reqBuf) {
+		.Ok(n) => n
+		.Err(_) => return
+	}
+	_ = testerIso.StartSend(reqBuf.AsSlice()[0..didReqLen], now)
+	_ = PumpIsoTp(var testerIso, var ecuIso, var now, 1u64, 32)
+	let rLen2 = match ecuIso.TakeRxMessage(var ecuRx) {
+		.Some(n) => n
+		.None => return
+	}
+	let respLen2 = server.HandleRequest(ecuRx.AsSlice()[0..rLen2], var ecuResp)
+	t.Assert(respLen2 == 32, "0x62 DID response is 32B (triggers multi-frame ISO-TP)")
+	_ = ecuIso.StartSend(ecuResp.AsSlice()[0..respLen2], now)
+	_ = PumpIsoTp(var ecuIso, var testerIso, var now, 1u64, 32)
+	let tLen2 = match testerIso.TakeRxMessage(var testerRx) {
+		.Some(n) => n
+		.None => return
+	}
+	var didVal: Array[U8, 256] = Array.Zero()
+	match DecodeReadDataByIdResponse(testerRx.AsSlice()[0..tLen2], 0xF18Cu16, var didVal) {
+		.Ok(vLen) => t.Assert(vLen == 29 && didVal[0] == b'E' && didVal[28] == b'D', "multi-frame ReadDID intact")
+		.Err(e) => t.Fail("decode 0x62 failed: " + e.message)
+	}
+
+	// 3. ReadDTCInformation (0x19 0x01 count & 0x19 0x02 list by status mask)
+	let dtcCntLen = match EncodeReadDtcInfo(roPolicy, DTC_SUB_REPORT_NUMBER_BY_STATUS_MASK, 0x08u8, var reqBuf) {
+		.Ok(n) => n
+		.Err(_) => return
+	}
+	let cntRespLen = server.HandleRequest(reqBuf.AsSlice()[0..dtcCntLen], var ecuResp)
+	match DecodeReadDtcCountResponse(ecuResp.AsSlice()[0..cntRespLen]) {
+		.Ok(c) => t.Assert(c.dtcCount == 2u16 && c.statusAvailabilityMask == 0xFFu8, "0x19 0x01 count == 2")
+		.Err(e) => t.Fail("decode 0x59 0x01 failed: " + e.message)
+	}
+	let dtcListLen = match EncodeReadDtcInfo(roPolicy, DTC_SUB_REPORT_DTC_BY_STATUS_MASK, 0x01u8, var reqBuf) {
+		.Ok(n) => n
+		.Err(_) => return
+	}
+	let listRespLen = server.HandleRequest(reqBuf.AsSlice()[0..dtcListLen], var ecuResp)
+	var dtcRecs: Array[UdsDtcRecord, 32] = [
+		UdsDtcRecord{},
+		UdsDtcRecord{},
+		UdsDtcRecord{},
+		UdsDtcRecord{},
+		UdsDtcRecord{},
+		UdsDtcRecord{},
+		UdsDtcRecord{},
+		UdsDtcRecord{},
+		UdsDtcRecord{},
+		UdsDtcRecord{},
+		UdsDtcRecord{},
+		UdsDtcRecord{},
+		UdsDtcRecord{},
+		UdsDtcRecord{},
+		UdsDtcRecord{},
+		UdsDtcRecord{},
+		UdsDtcRecord{},
+		UdsDtcRecord{},
+		UdsDtcRecord{},
+		UdsDtcRecord{},
+		UdsDtcRecord{},
+		UdsDtcRecord{},
+		UdsDtcRecord{},
+		UdsDtcRecord{},
+		UdsDtcRecord{},
+		UdsDtcRecord{},
+		UdsDtcRecord{},
+		UdsDtcRecord{},
+		UdsDtcRecord{},
+		UdsDtcRecord{},
+		UdsDtcRecord{},
+		UdsDtcRecord{},
+	]
+	match DecodeReadDtcRecordsResponse(ecuResp.AsSlice()[0..listRespLen], DTC_SUB_REPORT_DTC_BY_STATUS_MASK, var dtcRecs) {
+		.Ok(cnt) => t.Assert(
+			cnt == 1 && dtcRecs[0].dtc == 0x030100u32 && dtcRecs[0].status == 0x09u8,
+			"0x19 0x02 mask match",
+		)
+		.Err(e) => t.Fail("decode 0x59 0x02 failed: " + e.message)
+	}
+
+	// 4. TesterPresent (0x3E): normal + suppressPosRsp (0x80)
+	let tpLen = match EncodeTesterPresent(roPolicy, false, var reqBuf) {
+		.Ok(n) => n
+		.Err(_) => return
+	}
+	let tpRespLen = server.HandleRequest(reqBuf.AsSlice()[0..tpLen], var ecuResp)
+	match DecodeTesterPresentResponse(ecuResp.AsSlice()[0..tpRespLen]) {
+		.Ok(_) => {}
+		.Err(_) => t.Fail("TesterPresent normal failed")
+	}
+	let tpSupLen = match EncodeTesterPresent(roPolicy, true, var reqBuf) {
+		.Ok(n) => n
+		.Err(_) => return
+	}
+	let tpSupRespLen = server.HandleRequest(reqBuf.AsSlice()[0..tpSupLen], var ecuResp)
+	t.Assert(tpSupRespLen == 0, "TesterPresent suppressPosRsp emits 0 bytes")
+
+	// 5. Authorized Safety Policy Lock enforcement (ReadOnly default blocks all mutating SIDs!)
+	match EncodeClearDiagnosticInfo(roPolicy, 0xFFFFFFu32, var reqBuf) {
+		.Err(e) => t.Assert(e.kind == .PolicyDenied, "client blocks 0x14 under ReadOnly")
+		.Ok(_) => t.Fail("ReadOnly must block 0x14")
+	}
+	match EncodeWriteDataById(roPolicy, 0xF190u16, b"OVERWRITE", var reqBuf) {
+		.Err(e) => t.Assert(e.kind == .PolicyDenied, "client blocks 0x2E under ReadOnly")
+		.Ok(_) => t.Fail("ReadOnly must block 0x2E")
+	}
+	match EncodeDiagnosticSessionControl(roPolicy, SESSION_PROGRAMMING, false, var reqBuf) {
+		.Err(e) => t.Assert(e.kind == .PolicyDenied, "client blocks 0x10 0x02 ProgrammingSession under ReadOnly")
+		.Ok(_) => t.Fail("ReadOnly must block ProgrammingSession")
+	}
+	// Server-side enforcement on raw wire requests for 0x11, 0x14, 0x27, 0x2E, 0x31, 0x34
+	let blockedSids: Array[U8, 6] = [
+		SID_ECU_RESET, SID_CLEAR_DIAGNOSTIC_INFO, SID_SECURITY_ACCESS, SID_WRITE_DATA_BY_ID,
+		SID_ROUTINE_CONTROL, SID_REQUEST_DOWNLOAD,
+	]
+	var bIdx: I64 = 0
+	for bIdx < 6 {
+		let rawBlocked: Array[U8, 4] = [blockedSids[bIdx], 0x01u8, 0x02u8, 0x03u8]
+		let nResp = server.HandleRequest(rawBlocked.AsSlice(), var ecuResp)
+		t.Assert(nResp == 3, "blocked SID returns 3-byte NRC")
+		match DecodeNegativeResponse(ecuResp.AsSlice()[0..nResp]) {
+			.Ok(nr) => t.Assert(
+				nr.requestedSid == blockedSids[bIdx] && nr.nrc == NRC_SECURITY_ACCESS_DENIED,
+				"server returns NRC 0x33 for blocked SID",
+			)
+			.Err(_) => t.Fail("expected 0x7F NRC")
+		}
+		bIdx += 1
+	}
+
+	// Explicit opt-in authorizes ClearDiagnosticInformation (0x14), while 0x27 stays unconditionally blocked!
+	var authPolicy = DiagnosticPolicy.ReadOnly()
+	authPolicy.allowClearDtc = true
+	authPolicy.allowWriteDid = true
+	server.policy = authPolicy
+	match authPolicy.CheckService(SID_SECURITY_ACCESS, 0x01u8) {
+		.Err(e) => t.Assert(e.kind == .PolicyDenied, "0x27 SecurityAccess unconditionally blocked")
+		.Ok(_) => t.Fail("0x27 must ALWAYS be blocked")
+	}
+	let clrLen = match EncodeClearDiagnosticInfo(authPolicy, 0xFFFFFFu32, var reqBuf) {
+		.Ok(n) => n
+		.Err(_) => return
+	}
+	let clrRespLen = server.HandleRequest(reqBuf.AsSlice()[0..clrLen], var ecuResp)
+	match DecodeClearDiagnosticInfoResponse(ecuResp.AsSlice()[0..clrRespLen]) {
+		.Ok(_) => {}
+		.Err(_) => t.Fail("authorized 0x14 clear failed")
+	}
+	let afterClearLen = server.HandleRequest(b"\x19\x01\xFF", var ecuResp)
+	match DecodeReadDtcCountResponse(ecuResp.AsSlice()[0..afterClearLen]) {
+		.Ok(c) => t.Assert(c.dtcCount == 0u16, "DTC count is 0 after authorized ClearDiagnosticInformation")
+		.Err(_) => t.Fail("count after clear failed")
+	}
+}
+
+@Test
+fun TestObd2Modes0103070A09EndToEnd(t: ^testing.Test) {
+	var server = UdsServer.NewReadOnly()
+	server.obd.coolantTempC = 92i32
+	server.obd.shortFuelTrimRaw = 134u8
+	server.obd.longFuelTrimRaw = 122u8
+	server.obd.engineQuarterRpm = 10000u32 // 2500 RPM
+	server.obd.vehicleSpeedKph = 88u8
+	server.obd.mafCentiGramsPerSec = 1845u32 // 18.45 g/s
+	server.obd.throttleRaw = 128u8
+	_ = server.obd.SetVin(b"1HGCM82633A004352")
+
+	let dtcP = match ParseObdDtcCode(b"P0301") {
+		.Ok(v) => v
+		.Err(_) => return
+	}
+	let dtcC = match ParseObdDtcCode(b"C1234") {
+		.Ok(v) => v
+		.Err(_) => return
+	}
+	let dtcB = match ParseObdDtcCode(b"B0100") {
+		.Ok(v) => v
+		.Err(_) => return
+	}
+	let dtcU = match ParseObdDtcCode(b"U0100") {
+		.Ok(v) => v
+		.Err(_) => return
+	}
+	_ = server.obd.AddStoredDtc(dtcP)
+	_ = server.obd.AddStoredDtc(dtcC)
+	_ = server.obd.AddPendingDtc(dtcB)
+	_ = server.obd.AddPermanentDtc(dtcU)
+
+	var reqBuf: Array[U8, 4608] = Array.Zero()
+	var respBuf: Array[U8, 4608] = Array.Zero()
+
+	// Mode 01 live PIDs
+	let pidList: Array[U8, 7] = [
+		OBD_PID_COOLANT_TEMP, OBD_PID_SHORT_FUEL_TRIM_B1, OBD_PID_LONG_FUEL_TRIM_B1,
+		OBD_PID_ENGINE_RPM, OBD_PID_VEHICLE_SPEED, OBD_PID_MAF_RATE, OBD_PID_THROTTLE_POS,
+	]
+	var i: I64 = 0
+	for i < 7 {
+		let rLen = EncodeObdMode01Request(pidList[i], var reqBuf)
+		let pLen = server.HandleRequest(reqBuf.AsSlice()[0..rLen], var respBuf)
+		match DecodeObdMode01Response(respBuf.AsSlice()[0..pLen]) {
+			.Ok(.CoolantTempC(c)) => t.Assert(c == 92i32, "coolant 92C")
+			.Ok(.ShortFuelTrimMilliPct(v)) => t.Assert(v > 4000i32 && v < 5000i32, "STFT ~+4.68%")
+			.Ok(.LongFuelTrimMilliPct(v)) => t.Assert(v < -4000i32 && v > -5000i32, "LTFT ~-4.68%")
+			.Ok(.EngineQuarterRpm(q)) => t.Assert(q == 10000u32 && q / 4u32 == 2500u32, "RPM 2500")
+			.Ok(.VehicleSpeedKph(s)) => t.Assert(s == 88u8, "speed 88 kph")
+			.Ok(.MafCentiGramsPerSec(m)) => t.Assert(m == 1845u32, "MAF 18.45 g/s")
+			.Ok(.ThrottleMilliPct(th)) => t.Assert(th > 50000u32 && th < 51000u32, "throttle ~50.2%")
+			_ => t.Fail("unexpected Mode 01 decode")
+		}
+		i += 1
+	}
+
+	// Mode 03 (Stored), Mode 07 (Pending), Mode 0A (Permanent) DTC decoding + 5-char formatting
+	var dtcOut: Array[ObdDtc, 32] = [
+		ObdDtc{},
+		ObdDtc{},
+		ObdDtc{},
+		ObdDtc{},
+		ObdDtc{},
+		ObdDtc{},
+		ObdDtc{},
+		ObdDtc{},
+		ObdDtc{},
+		ObdDtc{},
+		ObdDtc{},
+		ObdDtc{},
+		ObdDtc{},
+		ObdDtc{},
+		ObdDtc{},
+		ObdDtc{},
+		ObdDtc{},
+		ObdDtc{},
+		ObdDtc{},
+		ObdDtc{},
+		ObdDtc{},
+		ObdDtc{},
+		ObdDtc{},
+		ObdDtc{},
+		ObdDtc{},
+		ObdDtc{},
+		ObdDtc{},
+		ObdDtc{},
+		ObdDtc{},
+		ObdDtc{},
+		ObdDtc{},
+		ObdDtc{},
+	]
+	let m3Req = match EncodeObdDtcRequest(OBD_MODE_STORED_DTC, var reqBuf) {
+		.Ok(n) => n
+		.Err(_) => return
+	}
+	let m3Resp = server.HandleRequest(reqBuf.AsSlice()[0..m3Req], var respBuf)
+	match DecodeObdDtcResponse(respBuf.AsSlice()[0..m3Resp], OBD_MODE_STORED_DTC, var dtcOut) {
+		.Ok(cnt) => {
+			t.Assert(cnt == 2, "2 stored DTCs")
+			t.Assert(
+				dtcOut[0].code[0] == b'P' && dtcOut[0].code[1] == b'0' &&
+					dtcOut[0].code[2] == b'3' && dtcOut[0].code[3] == b'0' &&
+					dtcOut[0].code[4] == b'1',
+				"P0301 formatted",
+			)
+			t.Assert(
+				dtcOut[1].code[0] == b'C' && dtcOut[1].code[1] == b'1' && dtcOut[1].code[4] == b'4',
+				"C1234 formatted",
+			)
+		}
+		.Err(e) => t.Fail("Mode 03 decode failed: " + e.message)
+	}
+	let m7Resp = server.HandleRequest(b"\x07", var respBuf)
+	match DecodeObdDtcResponse(respBuf.AsSlice()[0..m7Resp], OBD_MODE_PENDING_DTC, var dtcOut) {
+		.Ok(cnt) => t.Assert(cnt == 1 && dtcOut[0].code[0] == b'B' && dtcOut[0].code[2] == b'1', "B0100 pending")
+		.Err(_) => t.Fail("Mode 07 decode failed")
+	}
+	let mAResp = server.HandleRequest(b"\x0A", var respBuf)
+	match DecodeObdDtcResponse(respBuf.AsSlice()[0..mAResp], OBD_MODE_PERMANENT_DTC, var dtcOut) {
+		.Ok(cnt) => t.Assert(cnt == 1 && dtcOut[0].code[0] == b'U' && dtcOut[0].code[2] == b'1', "U0100 permanent")
+		.Err(_) => t.Fail("Mode 0A decode failed")
+	}
+
+	// Mode 09 PID 0x02 VIN over ISO-TP multi-frame (20B response -> FF + FC + 2 CFs)
+	var testerIso = match IsoTpEndpoint.New(IsoTpConfig{ txId: 0x7DFu32; rxId: 0x7E8u32 }) {
+		.Ok(e) => e
+		.Err(_) => return
+	}
+	var ecuIso = match IsoTpEndpoint.New(IsoTpConfig{ txId: 0x7E8u32; rxId: 0x7DFu32 }) {
+		.Ok(e) => e
+		.Err(_) => return
+	}
+	var now: U64 = 0u64
+	let vinReqLen = EncodeObdVinRequest(var reqBuf)
+	_ = testerIso.StartSend(reqBuf.AsSlice()[0..vinReqLen], now)
+	_ = PumpIsoTp(var testerIso, var ecuIso, var now, 1u64, 16)
+	var ecuRx: Array[U8, 4608] = Array.Zero()
+	let ecuRxLen = match ecuIso.TakeRxMessage(var ecuRx) {
+		.Some(n) => n
+		.None => return
+	}
+	let vinRespLen = server.HandleRequest(ecuRx.AsSlice()[0..ecuRxLen], var respBuf)
+	_ = ecuIso.StartSend(respBuf.AsSlice()[0..vinRespLen], now)
+	_ = PumpIsoTp(var ecuIso, var testerIso, var now, 1u64, 32)
+	var testerRx: Array[U8, 4608] = Array.Zero()
+	let testerRxLen = match testerIso.TakeRxMessage(var testerRx) {
+		.Some(n) => n
+		.None => return
+	}
+	match DecodeObdVinResponse(testerRx.AsSlice()[0..testerRxLen]) {
+		.Ok(v) => t.Assert(v.bytes[0] == b'1' && v.bytes[1] == b'H' && v.bytes[16] == b'2', "VIN E2E over ISO-TP")
+		.Err(e) => t.Fail("DecodeObdVinResponse failed: " + e.message)
+	}
+	// Reject invalid VIN characters (I/O/Q)
+	match server.obd.SetVin(b"1HGCM82633Q004352") {
+		.Err(e) => t.Assert(e.kind == .InvalidVin, "VIN with Q rejected")
+		.Ok(_) => t.Fail("VIN with Q should be rejected")
+	}
+}
+
+@Test
+fun TestUdsMalformedFrameFuzzNoPanic(t: ^testing.Test) {
+	var rng = 0xCAFEBABE87654321u64
+	var ep = match IsoTpEndpoint.New(IsoTpConfig{
+		txId: 0x7E0u32
+		rxId: 0x7E8u32
+		fd: true
+		txDl: 64u8
+	}) {
+		.Ok(e) => e
+		.Err(_) => return
+	}
+	var srv = UdsServer.NewReadOnly()
+	var respBuf: Array[U8, 4608] = Array.Zero()
+	var iter: I64 = 0
+	for iter < 500 {
+		var fData: Array[U8, 64] = Array.Zero()
+		let rawLen = (NextRng(var rng) % 16u64) as U8
+		let dl = can.DlcToLen(rawLen)
+		var i: I64 = 0
+		for i < dl as I64 {
+			fData[i] = (NextRng(var rng) & 0xFFu64) as U8
+			i += 1
+		}
+		let frame = can.CanFrame{
+			id: 0x7E8u32
+			extended: false
+			fd: dl > 8u8
+			len: dl
+			data: fData
+		}
+		_ = ep.OnCanFrame(frame, (iter * 10) as U64)
+		_ = ep.Tick((iter * 10) as U64)
+		let reqLen = (NextRng(var rng) % 32u64) as I64
+		_ = srv.HandleRequest(fData.AsSlice()[0..reqLen], var respBuf)
+		_ = DecodeObdMode01Response(fData.AsSlice()[0..reqLen])
+		_ = DecodeObdVinResponse(fData.AsSlice()[0..reqLen])
+		iter += 1
+	}
+	t.Assert(true, "500 fuzz iterations completed without panic")
+}

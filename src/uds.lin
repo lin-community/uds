@@ -1,0 +1,923 @@
+//! Zero-allocation `@NoGC` UDS (ISO 14229-1) codec, full NRC table, authorized read-only
+//! safety policy lock (`DiagnosticPolicy`), and Sans-IO `UdsServer` / client helpers.
+
+@file:NoGC
+
+/// ISO 14229-1 UDS Service Identifiers (SIDs).
+pub const SID_DIAGNOSTIC_SESSION_CONTROL: U8 = 0x10u8
+pub const SID_ECU_RESET: U8 = 0x11u8
+pub const SID_CLEAR_DIAGNOSTIC_INFO: U8 = 0x14u8
+pub const SID_READ_DTC_INFO: U8 = 0x19u8
+pub const SID_READ_DATA_BY_ID: U8 = 0x22u8
+pub const SID_SECURITY_ACCESS: U8 = 0x27u8
+pub const SID_WRITE_DATA_BY_ID: U8 = 0x2Eu8
+pub const SID_ROUTINE_CONTROL: U8 = 0x31u8
+pub const SID_REQUEST_DOWNLOAD: U8 = 0x34u8
+pub const SID_REQUEST_UPLOAD: U8 = 0x35u8
+pub const SID_TRANSFER_DATA: U8 = 0x36u8
+pub const SID_REQUEST_TRANSFER_EXIT: U8 = 0x37u8
+pub const SID_TESTER_PRESENT: U8 = 0x3Eu8
+pub const SID_NEGATIVE_RESPONSE: U8 = 0x7Fu8
+
+/// Bit 7 of a sub-function byte requests suppression of the positive response.
+pub const UDS_SUPPRESS_POS_RSP_BIT: U8 = 0x80u8
+
+/// DiagnosticSessionControl (`0x10`) standard session types.
+pub const SESSION_DEFAULT: U8 = 0x01u8
+pub const SESSION_PROGRAMMING: U8 = 0x02u8
+pub const SESSION_EXTENDED: U8 = 0x03u8
+pub const SESSION_SAFETY_SYSTEM: U8 = 0x04u8
+
+/// ReadDTCInformation (`0x19`) supported sub-functions.
+pub const DTC_SUB_REPORT_NUMBER_BY_STATUS_MASK: U8 = 0x01u8
+pub const DTC_SUB_REPORT_DTC_BY_STATUS_MASK: U8 = 0x02u8
+pub const DTC_SUB_REPORT_SUPPORTED_DTC: U8 = 0x0Au8
+
+/// ISO 14229-1 Negative Response Codes (NRC).
+pub const NRC_GENERAL_REJECT: U8 = 0x10u8
+pub const NRC_SERVICE_NOT_SUPPORTED: U8 = 0x11u8
+pub const NRC_SUB_FUNCTION_NOT_SUPPORTED: U8 = 0x12u8
+pub const NRC_INCORRECT_MESSAGE_LENGTH: U8 = 0x13u8
+pub const NRC_RESPONSE_TOO_LONG: U8 = 0x14u8
+pub const NRC_BUSY_REPEAT_REQUEST: U8 = 0x21u8
+pub const NRC_CONDITIONS_NOT_CORRECT: U8 = 0x22u8
+pub const NRC_REQUEST_SEQUENCE_ERROR: U8 = 0x24u8
+pub const NRC_NO_RESPONSE_FROM_SUBNET: U8 = 0x25u8
+pub const NRC_FAILURE_PREVENTS_EXECUTION: U8 = 0x26u8
+pub const NRC_REQUEST_OUT_OF_RANGE: U8 = 0x31u8
+pub const NRC_SECURITY_ACCESS_DENIED: U8 = 0x33u8
+pub const NRC_INVALID_KEY: U8 = 0x35u8
+pub const NRC_EXCEEDED_NUMBER_OF_ATTEMPTS: U8 = 0x36u8
+pub const NRC_REQUIRED_TIME_DELAY_NOT_EXPIRED: U8 = 0x37u8
+pub const NRC_UPLOAD_DOWNLOAD_NOT_ACCEPTED: U8 = 0x70u8
+pub const NRC_TRANSFER_DATA_SUSPENDED: U8 = 0x71u8
+pub const NRC_GENERAL_PROGRAMMING_FAILURE: U8 = 0x72u8
+pub const NRC_WRONG_BLOCK_SEQUENCE_COUNTER: U8 = 0x73u8
+pub const NRC_RESPONSE_PENDING: U8 = 0x78u8
+pub const NRC_SUB_FUNCTION_NOT_SUPPORTED_IN_ACTIVE_SESSION: U8 = 0x7Eu8
+pub const NRC_SERVICE_NOT_SUPPORTED_IN_ACTIVE_SESSION: U8 = 0x7Fu8
+pub const NRC_RPM_TOO_HIGH: U8 = 0x81u8
+pub const NRC_RPM_TOO_LOW: U8 = 0x82u8
+pub const NRC_ENGINE_IS_RUNNING: U8 = 0x83u8
+pub const NRC_ENGINE_IS_NOT_RUNNING: U8 = 0x84u8
+pub const NRC_ENGINE_RUN_TIME_TOO_LOW: U8 = 0x85u8
+pub const NRC_TEMPERATURE_TOO_HIGH: U8 = 0x86u8
+pub const NRC_TEMPERATURE_TOO_LOW: U8 = 0x87u8
+pub const NRC_VEHICLE_SPEED_TOO_HIGH: U8 = 0x88u8
+pub const NRC_VEHICLE_SPEED_TOO_LOW: U8 = 0x89u8
+pub const NRC_VOLTAGE_TOO_HIGH: U8 = 0x92u8
+pub const NRC_VOLTAGE_TOO_LOW: U8 = 0x93u8
+
+/// Returns the canonical ISO 14229-1 name for a Negative Response Code byte.
+pub fun NrcName(nrc: U8) -> String {
+	if nrc == NRC_GENERAL_REJECT {
+		return "GeneralReject"
+	}
+	if nrc == NRC_SERVICE_NOT_SUPPORTED {
+		return "ServiceNotSupported"
+	}
+	if nrc == NRC_SUB_FUNCTION_NOT_SUPPORTED {
+		return "SubFunctionNotSupported"
+	}
+	if nrc == NRC_INCORRECT_MESSAGE_LENGTH {
+		return "IncorrectMessageLengthOrInvalidFormat"
+	}
+	if nrc == NRC_RESPONSE_TOO_LONG {
+		return "ResponseTooLong"
+	}
+	if nrc == NRC_BUSY_REPEAT_REQUEST {
+		return "BusyRepeatRequest"
+	}
+	if nrc == NRC_CONDITIONS_NOT_CORRECT {
+		return "ConditionsNotCorrect"
+	}
+	if nrc == NRC_REQUEST_SEQUENCE_ERROR {
+		return "RequestSequenceError"
+	}
+	if nrc == NRC_NO_RESPONSE_FROM_SUBNET {
+		return "NoResponseFromSubnetComponent"
+	}
+	if nrc == NRC_FAILURE_PREVENTS_EXECUTION {
+		return "FailurePreventsExecutionOfRequestedAction"
+	}
+	if nrc == NRC_REQUEST_OUT_OF_RANGE {
+		return "RequestOutOfRange"
+	}
+	if nrc == NRC_SECURITY_ACCESS_DENIED {
+		return "SecurityAccessDenied"
+	}
+	if nrc == NRC_INVALID_KEY {
+		return "InvalidKey"
+	}
+	if nrc == NRC_EXCEEDED_NUMBER_OF_ATTEMPTS {
+		return "ExceededNumberOfAttempts"
+	}
+	if nrc == NRC_REQUIRED_TIME_DELAY_NOT_EXPIRED {
+		return "RequiredTimeDelayNotExpired"
+	}
+	if nrc == NRC_UPLOAD_DOWNLOAD_NOT_ACCEPTED {
+		return "UploadDownloadNotAccepted"
+	}
+	if nrc == NRC_TRANSFER_DATA_SUSPENDED {
+		return "TransferDataSuspended"
+	}
+	if nrc == NRC_GENERAL_PROGRAMMING_FAILURE {
+		return "GeneralProgrammingFailure"
+	}
+	if nrc == NRC_WRONG_BLOCK_SEQUENCE_COUNTER {
+		return "WrongBlockSequenceCounter"
+	}
+	if nrc == NRC_RESPONSE_PENDING {
+		return "RequestCorrectlyReceivedResponsePending"
+	}
+	if nrc == NRC_SUB_FUNCTION_NOT_SUPPORTED_IN_ACTIVE_SESSION {
+		return "SubFunctionNotSupportedInActiveSession"
+	}
+	if nrc == NRC_SERVICE_NOT_SUPPORTED_IN_ACTIVE_SESSION {
+		return "ServiceNotSupportedInActiveSession"
+	}
+	if nrc == NRC_RPM_TOO_HIGH {
+		return "RpmTooHigh"
+	}
+	if nrc == NRC_RPM_TOO_LOW {
+		return "RpmTooLow"
+	}
+	if nrc == NRC_ENGINE_IS_RUNNING {
+		return "EngineIsRunning"
+	}
+	if nrc == NRC_ENGINE_IS_NOT_RUNNING {
+		return "EngineIsNotRunning"
+	}
+	if nrc == NRC_ENGINE_RUN_TIME_TOO_LOW {
+		return "EngineRunTimeTooLow"
+	}
+	if nrc == NRC_TEMPERATURE_TOO_HIGH {
+		return "TemperatureTooHigh"
+	}
+	if nrc == NRC_TEMPERATURE_TOO_LOW {
+		return "TemperatureTooLow"
+	}
+	if nrc == NRC_VEHICLE_SPEED_TOO_HIGH {
+		return "VehicleSpeedTooHigh"
+	}
+	if nrc == NRC_VEHICLE_SPEED_TOO_LOW {
+		return "VehicleSpeedTooLow"
+	}
+	if nrc == NRC_VOLTAGE_TOO_HIGH {
+		return "VoltageTooHigh"
+	}
+	if nrc == NRC_VOLTAGE_TOO_LOW {
+		return "VoltageTooLow"
+	}
+	"UnknownNrc"
+}
+
+/// Authorized Safety Policy Lock for lawful automotive diagnostics.
+/// Defaults to strict `ReadOnly`: state-mutating and privileged services (`0x11` ECUReset,
+/// `0x14` ClearDiagnosticInformation, `0x2E` WriteDataByIdentifier, `0x31` RoutineControl,
+/// `0x34..0x37` Download/Upload/Transfer, `0x10 0x02` ProgrammingSession) are hard-blocked
+/// unless explicitly opted in by the caller. SecurityAccess (`0x27`) cracking/bypass is
+/// unconditionally disallowed.
+pub struct DiagnosticPolicy {
+	pub allowClearDtc: Bool = false
+	pub allowEcuReset: Bool = false
+	pub allowWriteDid: Bool = false
+	pub allowRoutineControl: Bool = false
+	pub allowDownload: Bool = false
+	pub allowProgrammingSession: Bool = false
+}
+
+def DiagnosticPolicy {
+	/// Returns the default strict read-only policy blocking all mutating services.
+	pub fun ReadOnly() -> DiagnosticPolicy {
+		DiagnosticPolicy{}
+	}
+
+	/// Checks whether `(sid, subFunc)` is permitted under this safety policy.
+	pub fun CheckService(self, sid: U8, subFunc: U8) -> Unit ! UdsError {
+		// Unconditionally block SecurityAccess (0x27): no cracking or immobilizer bypass.
+		if sid == SID_SECURITY_ACCESS {
+			return .Err(MakeUdsError(.PolicyDenied, "SecurityAccess (0x27) is unconditionally blocked by safety policy"))
+		}
+		if sid == SID_ECU_RESET {
+			if !self.allowEcuReset {
+				return .Err(MakeUdsError(.PolicyDenied, "ECUReset (0x11) blocked by ReadOnly diagnostic policy"))
+			}
+			return .Ok({})
+		}
+		if sid == SID_CLEAR_DIAGNOSTIC_INFO {
+			if !self.allowClearDtc {
+				return .Err(MakeUdsError(.PolicyDenied, "ClearDiagnosticInformation (0x14) blocked by ReadOnly diagnostic policy"))
+			}
+			return .Ok({})
+		}
+		if sid == SID_WRITE_DATA_BY_ID {
+			if !self.allowWriteDid {
+				return .Err(MakeUdsError(.PolicyDenied, "WriteDataByIdentifier (0x2E) blocked by ReadOnly diagnostic policy"))
+			}
+			return .Ok({})
+		}
+		if sid == SID_ROUTINE_CONTROL {
+			if !self.allowRoutineControl {
+				return .Err(MakeUdsError(.PolicyDenied, "RoutineControl (0x31) blocked by ReadOnly diagnostic policy"))
+			}
+			return .Ok({})
+		}
+		if sid == SID_REQUEST_DOWNLOAD || sid == SID_REQUEST_UPLOAD ||
+				sid == SID_TRANSFER_DATA || sid == SID_REQUEST_TRANSFER_EXIT {
+			if !self.allowDownload {
+				return .Err(MakeUdsError(
+					.PolicyDenied,
+					"Download/Transfer service (0x34..0x37) blocked by ReadOnly diagnostic policy",
+				))
+			}
+			return .Ok({})
+		}
+		if sid == SID_DIAGNOSTIC_SESSION_CONTROL {
+			let sess = subFunc & 0x7Fu8
+			if sess == SESSION_PROGRAMMING && !self.allowProgrammingSession {
+				return .Err(MakeUdsError(.PolicyDenied, "ProgrammingSession (0x10 0x02) blocked by ReadOnly diagnostic policy"))
+			}
+			return .Ok({})
+		}
+		.Ok({})
+	}
+}
+
+/// Decoded UDS `0x7F` Negative Response payload.
+pub struct UdsNegativeResponse {
+	pub requestedSid: U8 = 0u8
+	pub nrc: U8 = 0u8
+}
+
+/// Decoded `0x50` DiagnosticSessionControl positive response.
+pub struct SessionControlResponse {
+	pub session: U8 = SESSION_DEFAULT
+	/// P2 server max timing in milliseconds.
+	pub p2Ms: U16 = 50u16
+	/// P2* server max timing in 10 ms units.
+	pub p2Star10Ms: U16 = 500u16
+}
+
+/// Single 3-byte UDS DTC + 1-byte status record returned by `0x19` ReadDTCInformation.
+pub struct UdsDtcRecord {
+	/// 24-bit DTC identifier (`0x000000..0xFFFFFF`).
+	pub dtc: U32 = 0u32
+	pub status: U8 = 0u8
+}
+
+/// Decoded `0x59 0x01` ReportNumberOfDTCByStatusMask response.
+pub struct DtcCountResponse {
+	pub statusAvailabilityMask: U8 = 0u8
+	pub formatIdentifier: U8 = 0u8
+	pub dtcCount: U16 = 0u16
+}
+
+/// Stored DID entry inside `UdsServer`.
+struct DidEntry {
+	active: Bool = false
+	did: U16 = 0u16
+	len: U8 = 0u8
+	data: Array[U8, 64] = Array.Zero()
+}
+
+/// Zero-allocation Sans-IO UDS (ISO 14229-1) + OBD-II (SAE J1979) diagnostic ECU server
+/// with enforced `DiagnosticPolicy` safety lock.
+pub struct UdsServer {
+	pub policy: DiagnosticPolicy
+	pub activeSession: U8
+	pub p2Ms: U16
+	pub p2Star10Ms: U16
+	pub dtcStatusAvailMask: U8
+	dids: Array[DidEntry, 16]
+	dtcCount: U8
+	dtcs: Array[UdsDtcRecord, 32]
+	pub obd: ObdVehicleState
+}
+
+// --- UDS Request Encoders (policy-checked) & Response Decoders ---
+
+/// Encodes a `0x7F` Negative Response (`[0x7F, reqSid, nrc]`).
+pub fun EncodeNegativeResponse(reqSid: U8, nrc: U8, var dst: Array[U8, 4608]) -> I64 {
+	dst[0] = SID_NEGATIVE_RESPONSE
+	dst[1] = reqSid
+	dst[2] = nrc
+	3
+}
+
+/// Decodes a `0x7F` Negative Response.
+pub fun DecodeNegativeResponse(resp: Slice[U8]) -> UdsNegativeResponse ! UdsError {
+	if resp.Len() != 3 || resp[0] != SID_NEGATIVE_RESPONSE {
+		return .Err(MakeUdsError(.InvalidFormat, "invalid UDS 0x7F negative response"))
+	}
+	.Ok(UdsNegativeResponse{ requestedSid: resp[1]; nrc: resp[2] })
+}
+
+/// Encodes a `0x10` DiagnosticSessionControl request (enforcing `policy`).
+pub fun EncodeDiagnosticSessionControl(
+	policy: DiagnosticPolicy,
+	session: U8,
+	suppressPosRsp: Bool,
+	var dst: Array[U8, 4608],
+) -> I64 ! UdsError {
+	let clean = session & 0x7Fu8
+	if clean == 0u8 {
+		return .Err(MakeUdsError(.InvalidFormat, "session type cannot be 0"))
+	}
+	match policy.CheckService(SID_DIAGNOSTIC_SESSION_CONTROL, clean) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(e)
+	}
+	dst[0] = SID_DIAGNOSTIC_SESSION_CONTROL
+	dst[1] = if suppressPosRsp {
+		clean | UDS_SUPPRESS_POS_RSP_BIT
+	} else {
+		clean
+	}
+	.Ok(2)
+}
+
+/// Decodes a `0x50` DiagnosticSessionControl positive response (or returns `.NegativeResponse`).
+pub fun DecodeDiagnosticSessionControlResponse(resp: Slice[U8]) -> SessionControlResponse ! UdsError {
+	if resp.Len() == 3 && resp[0] == SID_NEGATIVE_RESPONSE {
+		return .Err(MakeNrcError(resp[2], NrcName(resp[2])))
+	}
+	if resp.Len() != 6 || resp[0] != SID_DIAGNOSTIC_SESSION_CONTROL + 0x40u8 {
+		return .Err(MakeUdsError(.InvalidFormat, "invalid DiagnosticSessionControl positive response"))
+	}
+	.Ok(SessionControlResponse{
+		session: resp[1]
+		p2Ms: ((resp[2] as U16) << 8u16) | (resp[3] as U16)
+		p2Star10Ms: ((resp[4] as U16) << 8u16) | (resp[5] as U16)
+	})
+}
+
+/// Encodes a `0x22` ReadDataByIdentifier request for a single DID.
+pub fun EncodeReadDataById(policy: DiagnosticPolicy, did: U16, var dst: Array[U8, 4608]) -> I64 ! UdsError {
+	match policy.CheckService(SID_READ_DATA_BY_ID, 0u8) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(e)
+	}
+	dst[0] = SID_READ_DATA_BY_ID
+	dst[1] = ((did >> 8u16) & 0xFFu16) as U8
+	dst[2] = (did & 0xFFu16) as U8
+	.Ok(3)
+}
+
+/// Decodes a single-DID `0x62` ReadDataByIdentifier response, copying its value into `valDst`
+/// and returning `(did, valueLen)`.
+pub fun DecodeReadDataByIdResponse(resp: Slice[U8], expectedDid: U16, var valDst: Array[U8, 256]) -> I64 ! UdsError {
+	if resp.Len() == 3 && resp[0] == SID_NEGATIVE_RESPONSE {
+		return .Err(MakeNrcError(resp[2], NrcName(resp[2])))
+	}
+	if resp.Len() < 3 || resp[0] != SID_READ_DATA_BY_ID + 0x40u8 {
+		return .Err(MakeUdsError(.InvalidFormat, "invalid ReadDataByIdentifier positive response"))
+	}
+	let gotDid = ((resp[1] as U16) << 8u16) | (resp[2] as U16)
+	if gotDid != expectedDid {
+		return .Err(MakeUdsError(.InvalidFormat, "ReadDataByIdentifier DID mismatch"))
+	}
+	let vLen = resp.Len() - 3
+	if vLen > 256 {
+		return .Err(MakeUdsError(.BufferTooSmall, "DID value exceeds 256-byte output buffer"))
+	}
+	var i: I64 = 0
+	for i < vLen {
+		valDst[i] = resp[3 + i]
+		i += 1
+	}
+	.Ok(vLen)
+}
+
+/// Encodes a `0x19` ReadDTCInformation request (`0x01` count by mask, `0x02` list by mask, `0x0A` supported).
+pub fun EncodeReadDtcInfo(
+	policy: DiagnosticPolicy,
+	subFunc: U8,
+	statusMask: U8,
+	var dst: Array[U8, 4608],
+) -> I64 ! UdsError {
+	match policy.CheckService(SID_READ_DTC_INFO, subFunc) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(e)
+	}
+	dst[0] = SID_READ_DTC_INFO
+	dst[1] = subFunc
+	if subFunc == DTC_SUB_REPORT_SUPPORTED_DTC {
+		return .Ok(2)
+	}
+	dst[2] = statusMask
+	.Ok(3)
+}
+
+/// Decodes a `0x59 0x01` ReportNumberOfDTCByStatusMask response.
+pub fun DecodeReadDtcCountResponse(resp: Slice[U8]) -> DtcCountResponse ! UdsError {
+	if resp.Len() == 3 && resp[0] == SID_NEGATIVE_RESPONSE {
+		return .Err(MakeNrcError(resp[2], NrcName(resp[2])))
+	}
+	if resp.Len() != 6 || resp[0] != SID_READ_DTC_INFO + 0x40u8 || resp[1] != DTC_SUB_REPORT_NUMBER_BY_STATUS_MASK {
+		return .Err(MakeUdsError(.InvalidFormat, "invalid ReadDTCInformation count response"))
+	}
+	.Ok(DtcCountResponse{
+		statusAvailabilityMask: resp[2]
+		formatIdentifier: resp[3]
+		dtcCount: ((resp[4] as U16) << 8u16) | (resp[5] as U16)
+	})
+}
+
+/// Decodes a `0x59 0x02` or `0x59 0x0A` DTC record list into `out`, returning record count.
+pub fun DecodeReadDtcRecordsResponse(
+	resp: Slice[U8],
+	expectedSubFunc: U8,
+	var out: Array[UdsDtcRecord, 32],
+) -> I64 ! UdsError {
+	if resp.Len() == 3 && resp[0] == SID_NEGATIVE_RESPONSE {
+		return .Err(MakeNrcError(resp[2], NrcName(resp[2])))
+	}
+	if resp.Len() < 3 || resp[0] != SID_READ_DTC_INFO + 0x40u8 || resp[1] != expectedSubFunc {
+		return .Err(MakeUdsError(.InvalidFormat, "invalid ReadDTCInformation list response"))
+	}
+	let rem = resp.Len() - 3
+	if rem % 4 != 0 {
+		return .Err(MakeUdsError(.InvalidFormat, "UDS DTC record list length not divisible by 4"))
+	}
+	let count = rem / 4
+	if count > 32 {
+		return .Err(MakeUdsError(.BufferTooSmall, "UDS DTC record list exceeds 32-entry buffer"))
+	}
+	var i: I64 = 0
+	for i < count {
+		let off = 3 + i * 4
+		let dtc = ((resp[off] as U32) << 16u32) | ((resp[off + 1] as U32) << 8u32) | (resp[off + 2] as U32)
+		out[i] = UdsDtcRecord{ dtc: dtc; status: resp[off + 3] }
+		i += 1
+	}
+	.Ok(count)
+}
+
+/// Encodes a `0x3E` TesterPresent request (`suppressPosRsp = true` sets `0x80`).
+pub fun EncodeTesterPresent(
+	policy: DiagnosticPolicy,
+	suppressPosRsp: Bool,
+	var dst: Array[U8, 4608],
+) -> I64 ! UdsError {
+	match policy.CheckService(SID_TESTER_PRESENT, 0u8) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(e)
+	}
+	dst[0] = SID_TESTER_PRESENT
+	dst[1] = if suppressPosRsp {
+		UDS_SUPPRESS_POS_RSP_BIT
+	} else {
+		0x00u8
+	}
+	.Ok(2)
+}
+
+/// Decodes a `0x7E` TesterPresent positive response.
+pub fun DecodeTesterPresentResponse(resp: Slice[U8]) -> Unit ! UdsError {
+	if resp.Len() == 3 && resp[0] == SID_NEGATIVE_RESPONSE {
+		return .Err(MakeNrcError(resp[2], NrcName(resp[2])))
+	}
+	if resp.Len() != 2 || resp[0] != SID_TESTER_PRESENT + 0x40u8 || resp[1] != 0x00u8 {
+		return .Err(MakeUdsError(.InvalidFormat, "invalid TesterPresent positive response"))
+	}
+	.Ok({})
+}
+
+/// Encodes a `0x14` ClearDiagnosticInformation request (requires `policy.allowClearDtc == true`).
+pub fun EncodeClearDiagnosticInfo(
+	policy: DiagnosticPolicy,
+	groupOfDtc: U32,
+	var dst: Array[U8, 4608],
+) -> I64 ! UdsError {
+	if groupOfDtc > 0xFFFFFFu32 {
+		return .Err(MakeUdsError(.InvalidFormat, "groupOfDTC must fit in 24 bits"))
+	}
+	match policy.CheckService(SID_CLEAR_DIAGNOSTIC_INFO, 0u8) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(e)
+	}
+	dst[0] = SID_CLEAR_DIAGNOSTIC_INFO
+	dst[1] = ((groupOfDtc >> 16u32) & 0xFFu32) as U8
+	dst[2] = ((groupOfDtc >> 8u32) & 0xFFu32) as U8
+	dst[3] = (groupOfDtc & 0xFFu32) as U8
+	.Ok(4)
+}
+
+/// Decodes a `0x54` ClearDiagnosticInformation positive response.
+pub fun DecodeClearDiagnosticInfoResponse(resp: Slice[U8]) -> Unit ! UdsError {
+	if resp.Len() == 3 && resp[0] == SID_NEGATIVE_RESPONSE {
+		return .Err(MakeNrcError(resp[2], NrcName(resp[2])))
+	}
+	if resp.Len() != 1 || resp[0] != SID_CLEAR_DIAGNOSTIC_INFO + 0x40u8 {
+		return .Err(MakeUdsError(.InvalidFormat, "invalid ClearDiagnosticInformation positive response"))
+	}
+	.Ok({})
+}
+
+/// Encodes a `0x2E` WriteDataByIdentifier request (requires `policy.allowWriteDid == true`).
+pub fun EncodeWriteDataById(
+	policy: DiagnosticPolicy,
+	did: U16,
+	value: Slice[U8],
+	var dst: Array[U8, 4608],
+) -> I64 ! UdsError {
+	match policy.CheckService(SID_WRITE_DATA_BY_ID, 0u8) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(e)
+	}
+	if value.Len() == 0 || 3 + value.Len() > ISOTP_MAX_STORAGE_LEN {
+		return .Err(MakeUdsError(.PayloadTooLong, "WriteDataByIdentifier value empty or too long"))
+	}
+	dst[0] = SID_WRITE_DATA_BY_ID
+	dst[1] = ((did >> 8u16) & 0xFFu16) as U8
+	dst[2] = (did & 0xFFu16) as U8
+	var i: I64 = 0
+	for i < value.Len() {
+		dst[3 + i] = value[i]
+		i += 1
+	}
+	.Ok(3 + value.Len())
+}
+
+// --- Sans-IO UdsServer implementation ---
+
+def UdsServer {
+	/// Creates a `UdsServer` locked to the default `DiagnosticPolicy.ReadOnly()`.
+	pub fun NewReadOnly() -> UdsServer {
+		UdsServer.WithPolicy(DiagnosticPolicy.ReadOnly())
+	}
+
+	/// Creates a `UdsServer` enforcing an explicit `DiagnosticPolicy`.
+	pub fun WithPolicy(policy: DiagnosticPolicy) -> UdsServer {
+		let emptyDid = DidEntry{}
+		let emptyDtc = UdsDtcRecord{}
+		UdsServer{
+			policy: policy
+			activeSession: SESSION_DEFAULT
+			p2Ms: 50u16
+			p2Star10Ms: 500u16
+			dtcStatusAvailMask: 0xFFu8
+			dids: [
+				emptyDid, emptyDid, emptyDid, emptyDid, emptyDid, emptyDid, emptyDid, emptyDid,
+				emptyDid, emptyDid, emptyDid, emptyDid, emptyDid, emptyDid, emptyDid, emptyDid,
+			]
+			dtcCount: 0u8
+			dtcs: [
+				emptyDtc, emptyDtc, emptyDtc, emptyDtc, emptyDtc, emptyDtc, emptyDtc, emptyDtc,
+				emptyDtc, emptyDtc, emptyDtc, emptyDtc, emptyDtc, emptyDtc, emptyDtc, emptyDtc,
+				emptyDtc, emptyDtc, emptyDtc, emptyDtc, emptyDtc, emptyDtc, emptyDtc, emptyDtc,
+				emptyDtc, emptyDtc, emptyDtc, emptyDtc, emptyDtc, emptyDtc, emptyDtc, emptyDtc,
+			]
+			obd: ObdVehicleState{}
+		}
+	}
+
+	/// Registers or updates a readable Data Identifier (DID) up to 64 bytes.
+	pub fun SetDid(var self, did: U16, value: Slice[U8]) -> Unit ! UdsError {
+		if value.Len() > 64 {
+			return .Err(MakeUdsError(.BufferTooSmall, "server DID value exceeds 64-byte slot"))
+		}
+		var freeIdx: I64 = -1
+		var targetIdx: I64 = -1
+		var i: I64 = 0
+		for i < 16 {
+			if self.dids[i].active && self.dids[i].did == did {
+				targetIdx = i
+				break
+			}
+			if !self.dids[i].active && freeIdx < 0 {
+				freeIdx = i
+			}
+			i += 1
+		}
+		let slot = if targetIdx >= 0 { targetIdx } else { freeIdx }
+		if slot < 0 {
+			return .Err(MakeUdsError(.BufferTooSmall, "server DID table full (max 16)"))
+		}
+		self.dids[slot].active = true
+		self.dids[slot].did = did
+		self.dids[slot].len = value.Len() as U8
+		var k: I64 = 0
+		for k < value.Len() {
+			self.dids[slot].data[k] = value[k]
+			k += 1
+		}
+		.Ok({})
+	}
+
+	/// Adds a 24-bit UDS DTC record to the server's fault memory.
+	pub fun AddDtc(var self, dtc: U32, status: U8) -> Unit ! UdsError {
+		if dtc > 0xFFFFFFu32 {
+			return .Err(MakeUdsError(.InvalidDtc, "UDS DTC exceeds 24 bits"))
+		}
+		if self.dtcCount >= 32u8 {
+			return .Err(MakeUdsError(.BufferTooSmall, "server UDS DTC table full (max 32)"))
+		}
+		self.dtcs[self.dtcCount as I64] = UdsDtcRecord{ dtc: dtc; status: status }
+		self.dtcCount += 1u8
+		.Ok({})
+	}
+
+	/// Processes an incoming UDS or OBD-II diagnostic request PDU and writes the response PDU
+	/// into `resp`. Returns `0` when `suppressPosRsp` suppresses a positive response.
+	pub fun HandleRequest(var self, req: Slice[U8], var resp: Array[U8, 4608]) -> I64 {
+		let n = req.Len()
+		if n == 0 {
+			return EncodeNegativeResponse(0x00u8, NRC_INCORRECT_MESSAGE_LENGTH, var resp)
+		}
+		let sid = req[0]
+		let subFunc: U8 = if n >= 2 { req[1] } else { 0u8 }
+
+		// Enforce safety policy lock unconditionally before executing any service
+		match self.policy.CheckService(sid, subFunc) {
+			.Ok(_) => {}
+			.Err(_) => return EncodeNegativeResponse(sid, NRC_SECURITY_ACCESS_DENIED, var resp)
+		}
+
+		// --- UDS Services ---
+		if sid == SID_DIAGNOSTIC_SESSION_CONTROL {
+			if n != 2 {
+				return EncodeNegativeResponse(sid, NRC_INCORRECT_MESSAGE_LENGTH, var resp)
+			}
+			let suppress = (subFunc & UDS_SUPPRESS_POS_RSP_BIT) != 0u8
+			let sess = subFunc & 0x7Fu8
+			if sess != SESSION_DEFAULT && sess != SESSION_PROGRAMMING &&
+					sess != SESSION_EXTENDED && sess != SESSION_SAFETY_SYSTEM {
+				return EncodeNegativeResponse(sid, NRC_SUB_FUNCTION_NOT_SUPPORTED, var resp)
+			}
+			self.activeSession = sess
+			if suppress {
+				return 0
+			}
+			resp[0] = sid + 0x40u8
+			resp[1] = sess
+			resp[2] = ((self.p2Ms >> 8u16) & 0xFFu16) as U8
+			resp[3] = (self.p2Ms & 0xFFu16) as U8
+			resp[4] = ((self.p2Star10Ms >> 8u16) & 0xFFu16) as U8
+			resp[5] = (self.p2Star10Ms & 0xFFu16) as U8
+			return 6
+		}
+
+		if sid == SID_TESTER_PRESENT {
+			if n != 2 {
+				return EncodeNegativeResponse(sid, NRC_INCORRECT_MESSAGE_LENGTH, var resp)
+			}
+			let suppress = (subFunc & UDS_SUPPRESS_POS_RSP_BIT) != 0u8
+			let clean = subFunc & 0x7Fu8
+			if clean != 0x00u8 {
+				return EncodeNegativeResponse(sid, NRC_SUB_FUNCTION_NOT_SUPPORTED, var resp)
+			}
+			if suppress {
+				return 0
+			}
+			resp[0] = sid + 0x40u8
+			resp[1] = 0x00u8
+			return 2
+		}
+
+		if sid == SID_READ_DATA_BY_ID {
+			if n < 3 || (n - 1) % 2 != 0 {
+				return EncodeNegativeResponse(sid, NRC_INCORRECT_MESSAGE_LENGTH, var resp)
+			}
+			var outPos: I64 = 1
+			resp[0] = sid + 0x40u8
+			var foundAny = false
+			var off: I64 = 1
+			for off < n {
+				let did = ((req[off] as U16) << 8u16) | (req[off + 1] as U16)
+				var s: I64 = 0
+				for s < 16 {
+					if self.dids[s].active && self.dids[s].did == did {
+						let vLen = self.dids[s].len as I64
+						if outPos + 2 + vLen > ISOTP_MAX_STORAGE_LEN {
+							return EncodeNegativeResponse(sid, NRC_RESPONSE_TOO_LONG, var resp)
+						}
+						resp[outPos] = req[off]
+						resp[outPos + 1] = req[off + 1]
+						var k: I64 = 0
+						for k < vLen {
+							resp[outPos + 2 + k] = self.dids[s].data[k]
+							k += 1
+						}
+						outPos += 2 + vLen
+						foundAny = true
+						break
+					}
+					s += 1
+				}
+				off += 2
+			}
+			if !foundAny {
+				return EncodeNegativeResponse(sid, NRC_REQUEST_OUT_OF_RANGE, var resp)
+			}
+			return outPos
+		}
+
+		if sid == SID_READ_DTC_INFO {
+			if n < 2 {
+				return EncodeNegativeResponse(sid, NRC_INCORRECT_MESSAGE_LENGTH, var resp)
+			}
+			let sub = req[1]
+			if sub == DTC_SUB_REPORT_NUMBER_BY_STATUS_MASK {
+				if n != 3 {
+					return EncodeNegativeResponse(sid, NRC_INCORRECT_MESSAGE_LENGTH, var resp)
+				}
+				let mask = req[2]
+				var matched: U16 = 0u16
+				var i: I64 = 0
+				for i < self.dtcCount as I64 {
+					if (self.dtcs[i].status & mask) != 0u8 {
+						matched += 1u16
+					}
+					i += 1
+				}
+				resp[0] = sid + 0x40u8
+				resp[1] = sub
+				resp[2] = self.dtcStatusAvailMask
+				resp[3] = 0x01u8 // ISO 14229-1 DTCFormatIdentifier
+				resp[4] = ((matched >> 8u16) & 0xFFu16) as U8
+				resp[5] = (matched & 0xFFu16) as U8
+				return 6
+			}
+			if sub == DTC_SUB_REPORT_DTC_BY_STATUS_MASK || sub == DTC_SUB_REPORT_SUPPORTED_DTC {
+				let wantAll = sub == DTC_SUB_REPORT_SUPPORTED_DTC
+				if (!wantAll && n != 3) || (wantAll && n != 2) {
+					return EncodeNegativeResponse(sid, NRC_INCORRECT_MESSAGE_LENGTH, var resp)
+				}
+				let mask: U8 = if wantAll { 0xFFu8 } else { req[2] }
+				resp[0] = sid + 0x40u8
+				resp[1] = sub
+				resp[2] = self.dtcStatusAvailMask
+				var pos: I64 = 3
+				var i: I64 = 0
+				for i < self.dtcCount as I64 {
+					if wantAll || (self.dtcs[i].status & mask) != 0u8 {
+						let dtc = self.dtcs[i].dtc
+						resp[pos] = ((dtc >> 16u32) & 0xFFu32) as U8
+						resp[pos + 1] = ((dtc >> 8u32) & 0xFFu32) as U8
+						resp[pos + 2] = (dtc & 0xFFu32) as U8
+						resp[pos + 3] = self.dtcs[i].status
+						pos += 4
+					}
+					i += 1
+				}
+				return pos
+			}
+			return EncodeNegativeResponse(sid, NRC_SUB_FUNCTION_NOT_SUPPORTED, var resp)
+		}
+
+		if sid == SID_CLEAR_DIAGNOSTIC_INFO {
+			if n != 4 {
+				return EncodeNegativeResponse(sid, NRC_INCORRECT_MESSAGE_LENGTH, var resp)
+			}
+			let group = ((req[1] as U32) << 16u32) | ((req[2] as U32) << 8u32) | (req[3] as U32)
+			if group == 0xFFFFFFu32 {
+				self.dtcCount = 0u8
+				self.obd.storedDtcCount = 0u8
+			} else {
+				// Remove exact matching DTC if present
+				var writeIdx: I64 = 0
+				var i: I64 = 0
+				for i < self.dtcCount as I64 {
+					if self.dtcs[i].dtc != group {
+						self.dtcs[writeIdx] = self.dtcs[i]
+						writeIdx += 1
+					}
+					i += 1
+				}
+				self.dtcCount = writeIdx as U8
+			}
+			resp[0] = sid + 0x40u8
+			return 1
+		}
+
+		if sid == SID_WRITE_DATA_BY_ID {
+			if n < 4 || n - 3 > 64 {
+				return EncodeNegativeResponse(sid, NRC_INCORRECT_MESSAGE_LENGTH, var resp)
+			}
+			let did = ((req[1] as U16) << 8u16) | (req[2] as U16)
+			match self.SetDid(did, req[3..n]) {
+				.Ok(_) => {
+					resp[0] = sid + 0x40u8
+					resp[1] = req[1]
+					resp[2] = req[2]
+					return 3
+				}
+				.Err(_) => return EncodeNegativeResponse(sid, NRC_REQUEST_OUT_OF_RANGE, var resp)
+			}
+		}
+
+		// --- OBD-II Services (SAE J1979) ---
+		if sid == OBD_MODE_CURRENT_DATA {
+			if n != 2 {
+				return EncodeNegativeResponse(sid, NRC_INCORRECT_MESSAGE_LENGTH, var resp)
+			}
+			let pid = req[1]
+			resp[0] = 0x41u8
+			resp[1] = pid
+			if pid == OBD_PID_SUPPORTED_01_20 {
+				// Bitmask for PIDs 0x05, 0x06, 0x07, 0x0C, 0x0D, 0x10, 0x11
+				let mask = (1u32 << 27u32) | (1u32 << 26u32) | (1u32 << 25u32) | (1u32 << 20u32) |
+					(1u32 << 19u32) | (1u32 << 16u32) | (1u32 << 15u32)
+				resp[2] = ((mask >> 24u32) & 0xFFu32) as U8
+				resp[3] = ((mask >> 16u32) & 0xFFu32) as U8
+				resp[4] = ((mask >> 8u32) & 0xFFu32) as U8
+				resp[5] = (mask & 0xFFu32) as U8
+				return 6
+			}
+			if pid == OBD_PID_COOLANT_TEMP {
+				resp[2] = (self.obd.coolantTempC + 40i32) as U8
+				return 3
+			}
+			if pid == OBD_PID_SHORT_FUEL_TRIM_B1 {
+				resp[2] = self.obd.shortFuelTrimRaw
+				return 3
+			}
+			if pid == OBD_PID_LONG_FUEL_TRIM_B1 {
+				resp[2] = self.obd.longFuelTrimRaw
+				return 3
+			}
+			if pid == OBD_PID_ENGINE_RPM {
+				resp[2] = ((self.obd.engineQuarterRpm >> 8u32) & 0xFFu32) as U8
+				resp[3] = (self.obd.engineQuarterRpm & 0xFFu32) as U8
+				return 4
+			}
+			if pid == OBD_PID_VEHICLE_SPEED {
+				resp[2] = self.obd.vehicleSpeedKph
+				return 3
+			}
+			if pid == OBD_PID_MAF_RATE {
+				resp[2] = ((self.obd.mafCentiGramsPerSec >> 8u32) & 0xFFu32) as U8
+				resp[3] = (self.obd.mafCentiGramsPerSec & 0xFFu32) as U8
+				return 4
+			}
+			if pid == OBD_PID_THROTTLE_POS {
+				resp[2] = self.obd.throttleRaw
+				return 3
+			}
+			return EncodeNegativeResponse(sid, NRC_REQUEST_OUT_OF_RANGE, var resp)
+		}
+
+		if sid == OBD_MODE_STORED_DTC || sid == OBD_MODE_PENDING_DTC || sid == OBD_MODE_PERMANENT_DTC {
+			if n != 1 {
+				return EncodeNegativeResponse(sid, NRC_INCORRECT_MESSAGE_LENGTH, var resp)
+			}
+			resp[0] = sid + 0x40u8
+			if sid == OBD_MODE_STORED_DTC {
+				let c = self.obd.storedDtcCount as I64
+				resp[1] = self.obd.storedDtcCount
+				var i: I64 = 0
+				for i < c {
+					let d = self.obd.storedDtcs[i]
+					resp[2 + i * 2] = ((d >> 8u16) & 0xFFu16) as U8
+					resp[3 + i * 2] = (d & 0xFFu16) as U8
+					i += 1
+				}
+				return 2 + c * 2
+			}
+			if sid == OBD_MODE_PENDING_DTC {
+				let c = self.obd.pendingDtcCount as I64
+				resp[1] = self.obd.pendingDtcCount
+				var i: I64 = 0
+				for i < c {
+					let d = self.obd.pendingDtcs[i]
+					resp[2 + i * 2] = ((d >> 8u16) & 0xFFu16) as U8
+					resp[3 + i * 2] = (d & 0xFFu16) as U8
+					i += 1
+				}
+				return 2 + c * 2
+			}
+			let c = self.obd.permanentDtcCount as I64
+			resp[1] = self.obd.permanentDtcCount
+			var i: I64 = 0
+			for i < c {
+				let d = self.obd.permanentDtcs[i]
+				resp[2 + i * 2] = ((d >> 8u16) & 0xFFu16) as U8
+				resp[3 + i * 2] = (d & 0xFFu16) as U8
+				i += 1
+			}
+			return 2 + c * 2
+		}
+
+		if sid == OBD_MODE_VEHICLE_INFO {
+			if n != 2 || req[1] != OBD_PID_VIN {
+				return EncodeNegativeResponse(sid, NRC_REQUEST_OUT_OF_RANGE, var resp)
+			}
+			if !self.obd.hasVin {
+				return EncodeNegativeResponse(sid, NRC_CONDITIONS_NOT_CORRECT, var resp)
+			}
+			resp[0] = 0x49u8
+			resp[1] = OBD_PID_VIN
+			resp[2] = 1u8
+			var i: I64 = 0
+			for i < 17 {
+				resp[3 + i] = self.obd.vin[i]
+				i += 1
+			}
+			return 20
+		}
+
+		EncodeNegativeResponse(sid, NRC_SERVICE_NOT_SUPPORTED, var resp)
+	}
+}

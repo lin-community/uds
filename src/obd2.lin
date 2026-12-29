@@ -1,0 +1,346 @@
+//! Zero-allocation `@NoGC` SAE J1979 OBD-II codec:
+//! Mode `01` (live PIDs: supported bitmap, coolant temp, fuel trims, RPM, vehicle speed,
+//! MAF, throttle), Mode `03`/`07`/`0A` DTC decoder with 5-char `P`/`C`/`B`/`U` formatting,
+//! and Mode `09` PID `0x02` 17-character VIN decoder.
+
+@file:NoGC
+
+/// SAE J1979 OBD-II Service Modes.
+pub const OBD_MODE_CURRENT_DATA: U8 = 0x01u8
+pub const OBD_MODE_STORED_DTC: U8 = 0x03u8
+pub const OBD_MODE_PENDING_DTC: U8 = 0x07u8
+pub const OBD_MODE_VEHICLE_INFO: U8 = 0x09u8
+pub const OBD_MODE_PERMANENT_DTC: U8 = 0x0Au8
+
+/// SAE J1979 Mode `01` Standard PIDs.
+pub const OBD_PID_SUPPORTED_01_20: U8 = 0x00u8
+pub const OBD_PID_COOLANT_TEMP: U8 = 0x05u8
+pub const OBD_PID_SHORT_FUEL_TRIM_B1: U8 = 0x06u8
+pub const OBD_PID_LONG_FUEL_TRIM_B1: U8 = 0x07u8
+pub const OBD_PID_ENGINE_RPM: U8 = 0x0Cu8
+pub const OBD_PID_VEHICLE_SPEED: U8 = 0x0Du8
+pub const OBD_PID_MAF_RATE: U8 = 0x10u8
+pub const OBD_PID_THROTTLE_POS: U8 = 0x11u8
+
+/// SAE J1979 Mode `09` PID `0x02` — Vehicle Identification Number (VIN).
+pub const OBD_PID_VIN: U8 = 0x02u8
+
+/// Decoded SAE J1979 Mode `01` live PID reading (fixed-point integer units, zero float).
+pub enum ObdPidValue {
+	/// PID `0x00`: 32-bit bitmask of supported PIDs `0x01..0x20`.
+	SupportedPids(U32)
+	/// PID `0x05`: Engine coolant temperature in degrees Celsius (`-40..215`).
+	CoolantTempC(I32)
+	/// PID `0x06`: Short-term fuel trim Bank 1 in milli-percent (`-100000..+99219`).
+	ShortFuelTrimMilliPct(I32)
+	/// PID `0x07`: Long-term fuel trim Bank 1 in milli-percent (`-100000..+99219`).
+	LongFuelTrimMilliPct(I32)
+	/// PID `0x0C`: Engine RPM in quarter-RPM units (`raw / 4` = integer RPM).
+	EngineQuarterRpm(U32)
+	/// PID `0x0D`: Vehicle speed in km/h (`0..255`).
+	VehicleSpeedKph(U8)
+	/// PID `0x10`: Mass air flow rate in `0.01 g/s` (`centi-g/s`).
+	MafCentiGramsPerSec(U32)
+	/// PID `0x11`: Throttle position in milli-percent (`0..100000`).
+	ThrottleMilliPct(U32)
+}
+
+/// Decoded 2-byte OBD-II Diagnostic Trouble Code with 5-character ASCII code (`P`/`C`/`B`/`U`).
+pub struct ObdDtc {
+	pub raw: U16 = 0u16
+	pub code: Array[U8, 5] = [b'P', b'0', b'0', b'0', b'0']
+}
+
+/// Validated 17-character ISO 3779 Vehicle Identification Number (VIN).
+pub struct ObdVin {
+	pub bytes: Array[U8, 17] = Array.Zero()
+}
+
+/// Snapshot of OBD-II vehicle telemetry used by `UdsServer` for loopback/ECU simulation.
+pub struct ObdVehicleState {
+	pub coolantTempC: I32 = 90i32
+	pub shortFuelTrimRaw: U8 = 128u8
+	pub longFuelTrimRaw: U8 = 128u8
+	pub engineQuarterRpm: U32 = 3200u32
+	pub vehicleSpeedKph: U8 = 65u8
+	pub mafCentiGramsPerSec: U32 = 1250u32
+	pub throttleRaw: U8 = 51u8
+	pub storedDtcCount: U8 = 0u8
+	pub storedDtcs: Array[U16, 16] = Array.Zero()
+	pub pendingDtcCount: U8 = 0u8
+	pub pendingDtcs: Array[U16, 16] = Array.Zero()
+	pub permanentDtcCount: U8 = 0u8
+	pub permanentDtcs: Array[U16, 16] = Array.Zero()
+	pub hasVin: Bool = false
+	pub vin: Array[U8, 17] = Array.Zero()
+}
+
+@Inline
+fun HexUpperDigit(n: U8) -> U8 {
+	let v = n & 0x0Fu8
+	if v < 10u8 {
+		b'0' + v
+	} else {
+		b'A' + (v - 10u8)
+	}
+}
+
+@Inline
+fun ParseHexDigit(c: U8) -> I64 {
+	if c >= b'0' && c <= b'9' {
+		return (c - b'0') as I64
+	}
+	if c >= b'A' && c <= b'F' {
+		return (c - b'A') as I64 + 10
+	}
+	if c >= b'a' && c <= b'f' {
+		return (c - b'a') as I64 + 10
+	}
+	-1
+}
+
+/// Encodes an OBD-II Mode `01` PID request `[0x01, pid]`.
+pub fun EncodeObdMode01Request(pid: U8, var dst: Array[U8, 4608]) -> I64 {
+	dst[0] = OBD_MODE_CURRENT_DATA
+	dst[1] = pid
+	2
+}
+
+/// Decodes an OBD-II Mode `01` response (`[0x41, pid, data...]`) into a typed `ObdPidValue`.
+pub fun DecodeObdMode01Response(resp: Slice[U8]) -> ObdPidValue ! UdsError {
+	let n = resp.Len()
+	if n < 3 {
+		return .Err(MakeUdsError(.InvalidFormat, "OBD-II Mode 01 response shorter than 3 bytes"))
+	}
+	if resp[0] != 0x41u8 {
+		return .Err(MakeUdsError(.InvalidFormat, "expected 0x41 positive response for OBD-II Mode 01"))
+	}
+	let pid = resp[1]
+	if pid == OBD_PID_SUPPORTED_01_20 {
+		if n < 6 {
+			return .Err(MakeUdsError(.InvalidFormat, "PID 0x00 requires 4 payload bytes"))
+		}
+		let mask = ((resp[2] as U32) << 24u32) | ((resp[3] as U32) << 16u32) | ((resp[4] as U32) << 8u32) |
+			(resp[5] as U32)
+		return .Ok(.SupportedPids(mask))
+	}
+	if pid == OBD_PID_COOLANT_TEMP {
+		return .Ok(.CoolantTempC(resp[2] as I32 - 40i32))
+	}
+	if pid == OBD_PID_SHORT_FUEL_TRIM_B1 {
+		let v = (resp[2] as I64 - 128) * 100000 / 128
+		return .Ok(.ShortFuelTrimMilliPct(v as I32))
+	}
+	if pid == OBD_PID_LONG_FUEL_TRIM_B1 {
+		let v = (resp[2] as I64 - 128) * 100000 / 128
+		return .Ok(.LongFuelTrimMilliPct(v as I32))
+	}
+	if pid == OBD_PID_ENGINE_RPM {
+		if n < 4 {
+			return .Err(MakeUdsError(.InvalidFormat, "PID 0x0C (RPM) requires 2 payload bytes"))
+		}
+		let raw = ((resp[2] as U32) << 8u32) | (resp[3] as U32)
+		return .Ok(.EngineQuarterRpm(raw))
+	}
+	if pid == OBD_PID_VEHICLE_SPEED {
+		return .Ok(.VehicleSpeedKph(resp[2]))
+	}
+	if pid == OBD_PID_MAF_RATE {
+		if n < 4 {
+			return .Err(MakeUdsError(.InvalidFormat, "PID 0x10 (MAF) requires 2 payload bytes"))
+		}
+		let raw = ((resp[2] as U32) << 8u32) | (resp[3] as U32)
+		return .Ok(.MafCentiGramsPerSec(raw))
+	}
+	if pid == OBD_PID_THROTTLE_POS {
+		let v = resp[2] as U64 * 100000u64 / 255u64
+		return .Ok(.ThrottleMilliPct(v as U32))
+	}
+	.Err(MakeUdsError(.UnsupportedPid, "unsupported OBD-II Mode 01 PID"))
+}
+
+/// Formats a 16-bit SAE J2012 / OBD-II DTC into its 5-character ASCII representation
+/// (`P` powertrain, `C` chassis, `B` body, `U` network + 4 hex digits).
+pub fun FormatObdDtcCode(raw: U16) -> Array[U8, 5] {
+	let sys = ((raw >> 14u16) & 0x03u16) as U8
+	let prefix: U8 = if sys == 0u8 {
+		b'P'
+	} else if sys == 1u8 {
+		b'C'
+	} else if sys == 2u8 {
+		b'B'
+	} else {
+		b'U'
+	}
+	let d1 = b'0' + ((raw >> 12u16) & 0x03u16) as U8
+	let d2 = HexUpperDigit(((raw >> 8u16) & 0x0Fu16) as U8)
+	let d3 = HexUpperDigit(((raw >> 4u16) & 0x0Fu16) as U8)
+	let d4 = HexUpperDigit((raw & 0x0Fu16) as U8)
+	[prefix, d1, d2, d3, d4]
+}
+
+/// Parses a 5-character OBD-II DTC string (`P`/`C`/`B`/`U` + `[0-3]` + 3 hex digits) into its 16-bit wire value.
+pub fun ParseObdDtcCode(code: Slice[U8]) -> U16 ! UdsError {
+	if code.Len() != 5 {
+		return .Err(MakeUdsError(.InvalidDtc, "OBD-II DTC string must be exactly 5 bytes"))
+	}
+	var sys: U16 = 0u16
+	if code[0] == b'P' || code[0] == b'p' {
+		sys = 0u16
+	} else if code[0] == b'C' || code[0] == b'c' {
+		sys = 1u16
+	} else if code[0] == b'B' || code[0] == b'b' {
+		sys = 2u16
+	} else if code[0] == b'U' || code[0] == b'u' {
+		sys = 3u16
+	} else {
+		return .Err(MakeUdsError(.InvalidDtc, "OBD-II DTC prefix must be P, C, B, or U"))
+	}
+	if code[1] < b'0' || code[1] > b'3' {
+		return .Err(MakeUdsError(.InvalidDtc, "OBD-II DTC second character must be '0'..'3'"))
+	}
+	let d1 = (code[1] - b'0') as U16
+	let d2 = ParseHexDigit(code[2])
+	let d3 = ParseHexDigit(code[3])
+	let d4 = ParseHexDigit(code[4])
+	if d2 < 0 || d3 < 0 || d4 < 0 {
+		return .Err(MakeUdsError(.InvalidDtc, "OBD-II DTC contains invalid hex digit"))
+	}
+	.Ok((sys << 14u16) | (d1 << 12u16) | ((d2 as U16) << 8u16) | ((d3 as U16) << 4u16) | (d4 as U16))
+}
+
+/// Encodes an OBD-II Mode `03` (stored), `07` (pending), or `0A` (permanent) DTC request.
+pub fun EncodeObdDtcRequest(mode: U8, var dst: Array[U8, 4608]) -> I64 ! UdsError {
+	if mode != OBD_MODE_STORED_DTC && mode != OBD_MODE_PENDING_DTC && mode != OBD_MODE_PERMANENT_DTC {
+		return .Err(MakeUdsError(.UnsupportedService, "OBD-II DTC mode must be 0x03, 0x07, or 0x0A"))
+	}
+	dst[0] = mode
+	.Ok(1)
+}
+
+/// Decodes an OBD-II Mode `03`/`07`/`0A` DTC response (`[mode+0x40, count, dtcHi, dtcLo, ...]`)
+/// into `out`, skipping `0x0000` padding entries. Returns number of decoded DTCs.
+pub fun DecodeObdDtcResponse(resp: Slice[U8], expectedMode: U8, var out: Array[ObdDtc, 32]) -> I64 ! UdsError {
+	if expectedMode != OBD_MODE_STORED_DTC && expectedMode != OBD_MODE_PENDING_DTC &&
+			expectedMode != OBD_MODE_PERMANENT_DTC {
+		return .Err(MakeUdsError(.UnsupportedService, "expectedMode must be 0x03, 0x07, or 0x0A"))
+	}
+	let n = resp.Len()
+	if n < 2 {
+		return .Err(MakeUdsError(.InvalidFormat, "OBD-II DTC response shorter than 2 bytes"))
+	}
+	if resp[0] != expectedMode + 0x40u8 {
+		return .Err(MakeUdsError(.InvalidFormat, "OBD-II DTC response mode mismatch"))
+	}
+	let declaredCount = resp[1] as I64
+	if 2 + declaredCount * 2 > n {
+		return .Err(MakeUdsError(.InvalidFormat, "OBD-II DTC response truncated before declared DTC count"))
+	}
+	var count: I64 = 0
+	var i: I64 = 0
+	for i < declaredCount {
+		let off = 2 + i * 2
+		let raw = ((resp[off] as U16) << 8u16) | (resp[off + 1] as U16)
+		if raw != 0u16 {
+			if count >= 32 {
+				return .Err(MakeUdsError(.BufferTooSmall, "OBD-II DTC list exceeds 32-entry output buffer"))
+			}
+			out[count] = ObdDtc{ raw: raw; code: FormatObdDtcCode(raw) }
+			count += 1
+		}
+		i += 1
+	}
+	.Ok(count)
+}
+
+/// Validates whether `c` is a legal ISO 3779 VIN character (`0-9`, `A-Z` excluding `I`, `O`, `Q`).
+@Inline
+pub fun IsValidVinChar(c: U8) -> Bool {
+	if c >= b'0' && c <= b'9' {
+		return true
+	}
+	if c >= b'A' && c <= b'Z' {
+		return c != b'I' && c != b'O' && c != b'Q'
+	}
+	false
+}
+
+/// Encodes an OBD-II Mode `09` PID `0x02` VIN request `[0x09, 0x02]`.
+pub fun EncodeObdVinRequest(var dst: Array[U8, 4608]) -> I64 {
+	dst[0] = OBD_MODE_VEHICLE_INFO
+	dst[1] = OBD_PID_VIN
+	2
+}
+
+/// Decodes and validates an OBD-II Mode `09` PID `0x02` VIN response (`[0x49, 0x02, numItems, 17-byte VIN]`).
+pub fun DecodeObdVinResponse(resp: Slice[U8]) -> ObdVin ! UdsError {
+	if resp.Len() < 20 {
+		return .Err(MakeUdsError(.InvalidVin, "OBD-II Mode 09 VIN response shorter than 20 bytes"))
+	}
+	if resp[0] != 0x49u8 || resp[1] != OBD_PID_VIN {
+		return .Err(MakeUdsError(.InvalidFormat, "unexpected header in OBD-II Mode 09 VIN response"))
+	}
+	if resp[2] == 0u8 {
+		return .Err(MakeUdsError(.InvalidVin, "OBD-II Mode 09 VIN response contains 0 items"))
+	}
+	var vin: Array[U8, 17] = Array.Zero()
+	var i: I64 = 0
+	for i < 17 {
+		let c = resp[3 + i]
+		if !IsValidVinChar(c) {
+			return .Err(MakeUdsError(.InvalidVin, "invalid ISO 3779 character in VIN"))
+		}
+		vin[i] = c
+		i += 1
+	}
+	.Ok(ObdVin{ bytes: vin })
+}
+
+def ObdVehicleState {
+	/// Sets a validated 17-character VIN on the vehicle state snapshot.
+	pub fun SetVin(var self, vin: Slice[U8]) -> Unit ! UdsError {
+		if vin.Len() != 17 {
+			return .Err(MakeUdsError(.InvalidVin, "VIN must be exactly 17 bytes"))
+		}
+		var i: I64 = 0
+		for i < 17 {
+			if !IsValidVinChar(vin[i]) {
+				return .Err(MakeUdsError(.InvalidVin, "VIN contains invalid ISO 3779 character"))
+			}
+			self.vin[i] = vin[i]
+			i += 1
+		}
+		self.hasVin = true
+		.Ok({})
+	}
+
+	/// Adds a stored OBD-II DTC (Mode `03`).
+	pub fun AddStoredDtc(var self, raw: U16) -> Unit ! UdsError {
+		if self.storedDtcCount >= 16u8 {
+			return .Err(MakeUdsError(.BufferTooSmall, "stored DTC table full"))
+		}
+		self.storedDtcs[self.storedDtcCount as I64] = raw
+		self.storedDtcCount += 1u8
+		.Ok({})
+	}
+
+	/// Adds a pending OBD-II DTC (Mode `07`).
+	pub fun AddPendingDtc(var self, raw: U16) -> Unit ! UdsError {
+		if self.pendingDtcCount >= 16u8 {
+			return .Err(MakeUdsError(.BufferTooSmall, "pending DTC table full"))
+		}
+		self.pendingDtcs[self.pendingDtcCount as I64] = raw
+		self.pendingDtcCount += 1u8
+		.Ok({})
+	}
+
+	/// Adds a permanent OBD-II DTC (Mode `0A`).
+	pub fun AddPermanentDtc(var self, raw: U16) -> Unit ! UdsError {
+		if self.permanentDtcCount >= 16u8 {
+			return .Err(MakeUdsError(.BufferTooSmall, "permanent DTC table full"))
+		}
+		self.permanentDtcs[self.permanentDtcCount as I64] = raw
+		self.permanentDtcCount += 1u8
+		.Ok({})
+	}
+}

@@ -1,0 +1,141 @@
+//! Structured zero-allocation error types for `uds` (ISO-TP / UDS / OBD-II).
+
+@file:NoGC
+
+/// Error categories returned by ISO-TP, UDS, and OBD-II operations.
+pub enum UdsErrorKind {
+	InvalidCanFrame
+	InvalidPci
+	SequenceMismatch
+	BufferTooSmall
+	PayloadTooLong
+	FlowControlOverflow
+	FlowControlWaitExceeded
+	Timeout
+	Busy
+	InvalidState
+	InvalidFormat
+	PolicyDenied
+	UnsupportedService
+	UnsupportedPid
+	InvalidDtc
+	InvalidVin
+	NegativeResponse
+}
+
+def UdsErrorKind: Eq {
+	pub fun Eq(self, other: UdsErrorKind) -> Bool {
+		match self {
+			.InvalidCanFrame => match other {
+				.InvalidCanFrame => true
+				_ => false
+			}
+			.InvalidPci => match other {
+				.InvalidPci => true
+				_ => false
+			}
+			.SequenceMismatch => match other {
+				.SequenceMismatch => true
+				_ => false
+			}
+			.BufferTooSmall => match other {
+				.BufferTooSmall => true
+				_ => false
+			}
+			.PayloadTooLong => match other {
+				.PayloadTooLong => true
+				_ => false
+			}
+			.FlowControlOverflow => match other {
+				.FlowControlOverflow => true
+				_ => false
+			}
+			.FlowControlWaitExceeded => match other {
+				.FlowControlWaitExceeded => true
+				_ => false
+			}
+			.Timeout => match other {
+				.Timeout => true
+				_ => false
+			}
+			.Busy => match other {
+				.Busy => true
+				_ => false
+			}
+			.InvalidState => match other {
+				.InvalidState => true
+				_ => false
+			}
+			.InvalidFormat => match other {
+				.InvalidFormat => true
+				_ => false
+			}
+			.PolicyDenied => match other {
+				.PolicyDenied => true
+				_ => false
+			}
+			.UnsupportedService => match other {
+				.UnsupportedService => true
+				_ => false
+			}
+			.UnsupportedPid => match other {
+				.UnsupportedPid => true
+				_ => false
+			}
+			.InvalidDtc => match other {
+				.InvalidDtc => true
+				_ => false
+			}
+			.InvalidVin => match other {
+				.InvalidVin => true
+				_ => false
+			}
+			.NegativeResponse => match other {
+				.NegativeResponse => true
+				_ => false
+			}
+		}
+	}
+
+	/// Returns a stable identifier string for this error kind.
+	pub fun Name(self) -> String {
+		match self {
+			.InvalidCanFrame => "InvalidCanFrame"
+			.InvalidPci => "InvalidPci"
+			.SequenceMismatch => "SequenceMismatch"
+			.BufferTooSmall => "BufferTooSmall"
+			.PayloadTooLong => "PayloadTooLong"
+			.FlowControlOverflow => "FlowControlOverflow"
+			.FlowControlWaitExceeded => "FlowControlWaitExceeded"
+			.Timeout => "Timeout"
+			.Busy => "Busy"
+			.InvalidState => "InvalidState"
+			.InvalidFormat => "InvalidFormat"
+			.PolicyDenied => "PolicyDenied"
+			.UnsupportedService => "UnsupportedService"
+			.UnsupportedPid => "UnsupportedPid"
+			.InvalidDtc => "InvalidDtc"
+			.InvalidVin => "InvalidVin"
+			.NegativeResponse => "NegativeResponse"
+		}
+	}
+}
+
+/// Structured error containing category, optional UDS NRC byte, and static detail message.
+pub struct UdsError {
+	pub kind: UdsErrorKind
+	pub nrc: U8 = 0u8
+	pub message: String = ""
+}
+
+/// Constructs a `UdsError` with zero heap allocation.
+@Inline
+pub fun MakeUdsError(kind: UdsErrorKind, message: String) -> UdsError {
+	UdsError{ kind: kind; nrc: 0u8; message: message }
+}
+
+/// Constructs a `UdsError` carrying an ISO 14229 Negative Response Code.
+@Inline
+pub fun MakeNrcError(nrc: U8, message: String) -> UdsError {
+	UdsError{ kind: .NegativeResponse; nrc: nrc; message: message }
+}
