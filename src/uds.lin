@@ -194,7 +194,12 @@ def DiagnosticPolicy {
 	}
 
 	/// Checks whether `(sid, subFunc)` is permitted under this safety policy.
+	@Inline
 	pub fun CheckService(self, sid: U8, subFunc: U8) -> Unit ! UdsError {
+		// Fast path for always-permitted read-only diagnostic services.
+		if sid == SID_READ_DATA_BY_ID || sid == SID_READ_DTC_INFO || sid == SID_TESTER_PRESENT {
+			return .Ok({})
+		}
 		// Unconditionally block SecurityAccess (0x27): no cracking or immobilizer bypass.
 		if sid == SID_SECURITY_ACCESS {
 			return .Err(MakeUdsError(.PolicyDenied, "SecurityAccess (0x27) is unconditionally blocked by safety policy"))
@@ -353,6 +358,7 @@ pub fun DecodeDiagnosticSessionControlResponse(resp: Slice[U8]) -> SessionContro
 }
 
 /// Encodes a `0x22` ReadDataByIdentifier request for a single DID.
+@Inline
 pub fun EncodeReadDataById(policy: DiagnosticPolicy, did: U16, var dst: Array[U8, 4608]) -> I64 ! UdsError {
 	match policy.CheckService(SID_READ_DATA_BY_ID, 0u8) {
 		.Ok(_) => {}
@@ -366,6 +372,7 @@ pub fun EncodeReadDataById(policy: DiagnosticPolicy, did: U16, var dst: Array[U8
 
 /// Decodes a single-DID `0x62` ReadDataByIdentifier response, copying its value into `valDst`
 /// and returning `(did, valueLen)`.
+@Inline
 pub fun DecodeReadDataByIdResponse(resp: Slice[U8], expectedDid: U16, var valDst: Array[U8, 256]) -> I64 ! UdsError {
 	if resp.Len() == 3 && resp[0] == SID_NEGATIVE_RESPONSE {
 		return .Err(MakeNrcError(resp[2], NrcName(resp[2])))
@@ -390,6 +397,7 @@ pub fun DecodeReadDataByIdResponse(resp: Slice[U8], expectedDid: U16, var valDst
 }
 
 /// Encodes a `0x19` ReadDTCInformation request (`0x01` count by mask, `0x02` list by mask, `0x0A` supported).
+@Inline
 pub fun EncodeReadDtcInfo(
 	policy: DiagnosticPolicy,
 	subFunc: U8,
@@ -425,6 +433,7 @@ pub fun DecodeReadDtcCountResponse(resp: Slice[U8]) -> DtcCountResponse ! UdsErr
 }
 
 /// Decodes a `0x59 0x02` or `0x59 0x0A` DTC record list into `out`, returning record count.
+@Inline
 pub fun DecodeReadDtcRecordsResponse(
 	resp: Slice[U8],
 	expectedSubFunc: U8,

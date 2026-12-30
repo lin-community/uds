@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Zero-GC, 100% pure-Lin bare-metal (`@NoGC` / `--bare`) Sans-IO ISO-TP (ISO 15765-2), UDS (ISO 14229-1) with an enforced read-only safety policy lock, and OBD-II (SAE J1979) diagnostic protocol library built directly on `lin-community/can`. Compiles cleanly with zero warnings across `--bare`, `--bare --target aarch64-none`, `--bare --target riscv64-none`, `wasm32-wasi`, `js-none`, `native`, and `x86_64-linux`. Requires Lin `>=0.22.0`.
+Zero-GC, 100% pure-Lin bare-metal (`@NoGC` / `--bare`) Sans-IO ISO-TP (ISO 15765-2), UDS (ISO 14229-1) with an enforced read-only safety policy lock, and OBD-II (SAE J1979) diagnostic protocol library built directly on `lin-community/can`. Compiles cleanly with zero warnings across `--bare`, `--bare --target aarch64-none`, `--bare --target riscv64-none`, `wasm32-wasi`, `js-none`, `native`, `x86_64-linux`, and `x86_64-windows`. Requires Lin `>=0.22.0-rc.1`.
 
 ## Safety Boundary (`DiagnosticPolicy`)
 
@@ -29,7 +29,7 @@ This library is designed strictly for **lawful automotive and industrial diagnos
 
 ```toml
 [dependencies]
-uds = { pkg = "lin-community/uds", version = "^0.1.0" }
+uds = { pkg = "lin-community/uds", version = "^0.1.1" }
 ```
 
 ```lin
@@ -52,14 +52,14 @@ fun ReadVinDid() -> I64 {
 
 ## Benchmarks
 
-Measured with `lin bench --samples 3 --time 150ms` (`aarch64-macos`):
+Measured with `lin bench --opt speed --samples 5 --time 200ms .` (`Lin 0.22.0-rc.1`, `aarch64-macos`):
 
-| Benchmark | Median | Throughput | Alloc / op |
-| --- | ---: | ---: | ---: |
-| `BenchIsoTpClassicMultiFrame64B` | 2.1 us | 29.5 MB/s | 0 B / 0 allocs |
-| `BenchIsoTpCanFdMultiFrame256B` | 2.1 us | 116.4 MB/s | 0 B / 0 allocs |
-| `BenchUdsReadDidAndDtc` | 296.0 ns | 116.0 MB/s | 0 B / 0 allocs |
-| `BenchObd2PidAndDtcDecode` | 155.6 ns | 183.9 MB/s | 0 B / 0 allocs |
+| Benchmark | Before (`0.1.0`) | After (`0.1.1`) | Speedup | Throughput | Alloc / op |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `BenchIsoTpClassicMultiFrame64B` | 1.6 us | 1.4 us | 1.14x | 43.1 MB/s | 0 B / 0 allocs |
+| `BenchIsoTpCanFdMultiFrame256B` | 1.7 us | 1.5 us | 1.13x | 166.4 MB/s | 0 B / 0 allocs |
+| `BenchUdsReadDidAndDtc` | 263.1 ns | 211.8 ns | 1.24x | 162.1 MB/s | 0 B / 0 allocs |
+| `BenchObd2PidAndDtcDecode` | 106.3 ns | 85.4 ns | 1.24x | 335.0 MB/s | 0 B / 0 allocs |
 
 ## License
 

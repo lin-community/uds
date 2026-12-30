@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-零 GC、100% 纯 Lin 裸机（`@NoGC` / `--bare`）Sans-IO 诊断协议库，基于 `lin-community/can` 实现 ISO-TP（ISO 15765-2）、内置只读安全策略锁的 UDS（ISO 14229-1）与 OBD-II（SAE J1979）。全面零警告通过 `--bare`、`--bare --target aarch64-none`、`--bare --target riscv64-none`、`wasm32-wasi`、`js-none`、`native` 与 `x86_64-linux` 检查。需要 Lin `>=0.22.0`。
+零 GC、100% 纯 Lin 裸机（`@NoGC` / `--bare`）Sans-IO 诊断协议库，基于 `lin-community/can` 实现 ISO-TP（ISO 15765-2）、内置只读安全策略锁的 UDS（ISO 14229-1）与 OBD-II（SAE J1979）。全面零警告通过 `--bare`、`--bare --target aarch64-none`、`--bare --target riscv64-none`、`wasm32-wasi`、`js-none`、`native`、`x86_64-linux` 与 `x86_64-windows` 检查。需要 Lin `>=0.22.0-rc.1`。
 
 ## 安全边界（`DiagnosticPolicy` 只读策略锁）
 
@@ -29,7 +29,7 @@
 
 ```toml
 [dependencies]
-uds = { pkg = "lin-community/uds", version = "^0.1.0" }
+uds = { pkg = "lin-community/uds", version = "^0.1.1" }
 ```
 
 ```lin
@@ -52,14 +52,14 @@ fun ReadVinDid() -> I64 {
 
 ## 基准测试
 
-`lin bench --samples 3 --time 150ms`（`aarch64-macos`）实测结果：
+`lin bench --opt speed --samples 5 --time 200ms .`（`Lin 0.22.0-rc.1`，`aarch64-macos`）实测结果：
 
-| 基准项 | 中位数 | 吞吐量 | 每次分配 |
-| --- | ---: | ---: | ---: |
-| `BenchIsoTpClassicMultiFrame64B` | 2.1 us | 29.5 MB/s | 0 B / 0 allocs |
-| `BenchIsoTpCanFdMultiFrame256B` | 2.1 us | 116.4 MB/s | 0 B / 0 allocs |
-| `BenchUdsReadDidAndDtc` | 296.0 ns | 116.0 MB/s | 0 B / 0 allocs |
-| `BenchObd2PidAndDtcDecode` | 155.6 ns | 183.9 MB/s | 0 B / 0 allocs |
+| 基准项 | 优化前（`0.1.0`） | 优化后（`0.1.1`） | 加速比 | 吞吐量 | 每次分配 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `BenchIsoTpClassicMultiFrame64B` | 1.6 us | 1.4 us | 1.14x | 43.1 MB/s | 0 B / 0 allocs |
+| `BenchIsoTpCanFdMultiFrame256B` | 1.7 us | 1.5 us | 1.13x | 166.4 MB/s | 0 B / 0 allocs |
+| `BenchUdsReadDidAndDtc` | 263.1 ns | 211.8 ns | 1.24x | 162.1 MB/s | 0 B / 0 allocs |
+| `BenchObd2PidAndDtcDecode` | 106.3 ns | 85.4 ns | 1.24x | 335.0 MB/s | 0 B / 0 allocs |
 
 ## 许可证
 

@@ -107,6 +107,7 @@ pub fun EncodeObdMode01Request(pid: U8, var dst: Array[U8, 4608]) -> I64 {
 }
 
 /// Decodes an OBD-II Mode `01` response (`[0x41, pid, data...]`) into a typed `ObdPidValue`.
+@Inline
 pub fun DecodeObdMode01Response(resp: Slice[U8]) -> ObdPidValue ! UdsError {
 	let n = resp.Len()
 	if n < 3 {
@@ -161,6 +162,7 @@ pub fun DecodeObdMode01Response(resp: Slice[U8]) -> ObdPidValue ! UdsError {
 
 /// Formats a 16-bit SAE J2012 / OBD-II DTC into its 5-character ASCII representation
 /// (`P` powertrain, `C` chassis, `B` body, `U` network + 4 hex digits).
+@Inline
 pub fun FormatObdDtcCode(raw: U16) -> Array[U8, 5] {
 	let sys = ((raw >> 14u16) & 0x03u16) as U8
 	let prefix: U8 = if sys == 0u8 {
@@ -220,6 +222,7 @@ pub fun EncodeObdDtcRequest(mode: U8, var dst: Array[U8, 4608]) -> I64 ! UdsErro
 
 /// Decodes an OBD-II Mode `03`/`07`/`0A` DTC response (`[mode+0x40, count, dtcHi, dtcLo, ...]`)
 /// into `out`, skipping `0x0000` padding entries. Returns number of decoded DTCs.
+@Inline
 pub fun DecodeObdDtcResponse(resp: Slice[U8], expectedMode: U8, var out: Array[ObdDtc, 32]) -> I64 ! UdsError {
 	if expectedMode != OBD_MODE_STORED_DTC && expectedMode != OBD_MODE_PENDING_DTC &&
 			expectedMode != OBD_MODE_PERMANENT_DTC {
@@ -273,6 +276,7 @@ pub fun EncodeObdVinRequest(var dst: Array[U8, 4608]) -> I64 {
 }
 
 /// Decodes and validates an OBD-II Mode `09` PID `0x02` VIN response (`[0x49, 0x02, numItems, 17-byte VIN]`).
+@Inline
 pub fun DecodeObdVinResponse(resp: Slice[U8]) -> ObdVin ! UdsError {
 	if resp.Len() < 20 {
 		return .Err(MakeUdsError(.InvalidVin, "OBD-II Mode 09 VIN response shorter than 20 bytes"))
