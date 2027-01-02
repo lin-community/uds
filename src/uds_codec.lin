@@ -1,0 +1,250 @@
+//! Zero-allocation `@NoGC` UDS (ISO 14229-1) policy-checked request encoders and response decoders.
+
+@file:NoGC
+
+/// Encodes a `0x7F` Negative Response (`[0x7F, reqSid, nrc]`).
+pub fun EncodeNegativeResponse(reqSid: U8, nrc: U8, var dst: Array[U8, 4608]) -> I64 {
+	dst[0] = SID_NEGATIVE_RESPONSE
+	dst[1] = reqSid
+	dst[2] = nrc
+	3
+}
+
+/// Decodes a `0x7F` Negative Response.
+pub fun DecodeNegativeResponse(resp: Slice[U8]) -> UdsNegativeResponse ! UdsError {
+	if resp.Len() != 3 || resp[0] != SID_NEGATIVE_RESPONSE {
+		return .Err(MakeUdsError(.InvalidFormat, "invalid UDS 0x7F negative response"))
+	}
+	.Ok(UdsNegativeResponse{ requestedSid: resp[1]; nrc: resp[2] })
+}
+
+/// Encodes a `0x10` DiagnosticSessionControl request (enforcing `policy`).
+pub fun EncodeDiagnosticSessionControl(
+	policy: DiagnosticPolicy,
+	session: U8,
+	suppressPosRsp: Bool,
+	var dst: Array[U8, 4608],
+) -> I64 ! UdsError {
+	let clean = session & 0x7Fu8
+	if clean == 0u8 {
+		return .Err(MakeUdsError(.InvalidFormat, "session type cannot be 0"))
+	}
+	match policy.CheckService(SID_DIAGNOSTIC_SESSION_CONTROL, clean) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(e)
+	}
+	dst[0] = SID_DIAGNOSTIC_SESSION_CONTROL
+	dst[1] = if suppressPosRsp {
+		clean | UDS_SUPPRESS_POS_RSP_BIT
+	} else {
+		clean
+	}
+	.Ok(2)
+}
+
+/// Decodes a `0x50` DiagnosticSessionControl positive response (or returns `.NegativeResponse`).
+pub fun DecodeDiagnosticSessionControlResponse(resp: Slice[U8]) -> SessionControlResponse ! UdsError {
+	if resp.Len() == 3 && resp[0] == SID_NEGATIVE_RESPONSE {
+		return .Err(MakeNrcError(resp[2], NrcName(resp[2])))
+	}
+	if resp.Len() != 6 || resp[0] != SID_DIAGNOSTIC_SESSION_CONTROL + 0x40u8 {
+		return .Err(MakeUdsError(.InvalidFormat, "invalid DiagnosticSessionControl positive response"))
+	}
+	.Ok(SessionControlResponse{
+		session: resp[1]
+		p2Ms: ((resp[2] as U16) << 8u16) | (resp[3] as U16)
+		p2Star10Ms: ((resp[4] as U16) << 8u16) | (resp[5] as U16)
+	})
+}
+
+/// Encodes a `0x22` ReadDataByIdentifier request for a single DID.
+@Inline
+pub fun EncodeReadDataById(policy: DiagnosticPolicy, did: U16, var dst: Array[U8, 4608]) -> I64 ! UdsError {
+	match policy.CheckService(SID_READ_DATA_BY_ID, 0u8) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(e)
+	}
+	dst[0] = SID_READ_DATA_BY_ID
+	dst[1] = ((did >> 8u16) & 0xFFu16) as U8
+	dst[2] = (did & 0xFFu16) as U8
+	.Ok(3)
+}
+
+/// Decodes a single-DID `0x62` ReadDataByIdentifier response, copying its value into `valDst`
+/// and returning `(did, valueLen)`.
+@Inline
+pub fun DecodeReadDataByIdResponse(resp: Slice[U8], expectedDid: U16, var valDst: Array[U8, 256]) -> I64 ! UdsError {
+	if resp.Len() == 3 && resp[0] == SID_NEGATIVE_RESPONSE {
+		return .Err(MakeNrcError(resp[2], NrcName(resp[2])))
+	}
+	if resp.Len() < 3 || resp[0] != SID_READ_DATA_BY_ID + 0x40u8 {
+		return .Err(MakeUdsError(.InvalidFormat, "invalid ReadDataByIdentifier positive response"))
+	}
+	let gotDid = ((resp[1] as U16) << 8u16) | (resp[2] as U16)
+	if gotDid != expectedDid {
+		return .Err(MakeUdsError(.InvalidFormat, "ReadDataByIdentifier DID mismatch"))
+	}
+	let vLen = resp.Len() - 3
+	if vLen > 256 {
+		return .Err(MakeUdsError(.BufferTooSmall, "DID value exceeds 256-byte output buffer"))
+	}
+	var i: I64 = 0
+	for i < vLen {
+		valDst[i] = resp[3 + i]
+		i += 1
+	}
+	.Ok(vLen)
+}
+
+/// Encodes a `0x19` ReadDTCInformation request (`0x01` count by mask, `0x02` list by mask, `0x0A` supported).
+@Inline
+pub fun EncodeReadDtcInfo(
+	policy: DiagnosticPolicy,
+	subFunc: U8,
+	statusMask: U8,
+	var dst: Array[U8, 4608],
+) -> I64 ! UdsError {
+	match policy.CheckService(SID_READ_DTC_INFO, subFunc) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(e)
+	}
+	dst[0] = SID_READ_DTC_INFO
+	dst[1] = subFunc
+	if subFunc == DTC_SUB_REPORT_SUPPORTED_DTC {
+		return .Ok(2)
+	}
+	dst[2] = statusMask
+	.Ok(3)
+}
+
+/// Decodes a `0x59 0x01` ReportNumberOfDTCByStatusMask response.
+pub fun DecodeReadDtcCountResponse(resp: Slice[U8]) -> DtcCountResponse ! UdsError {
+	if resp.Len() == 3 && resp[0] == SID_NEGATIVE_RESPONSE {
+		return .Err(MakeNrcError(resp[2], NrcName(resp[2])))
+	}
+	if resp.Len() != 6 || resp[0] != SID_READ_DTC_INFO + 0x40u8 || resp[1] != DTC_SUB_REPORT_NUMBER_BY_STATUS_MASK {
+		return .Err(MakeUdsError(.InvalidFormat, "invalid ReadDTCInformation count response"))
+	}
+	.Ok(DtcCountResponse{
+		statusAvailabilityMask: resp[2]
+		formatIdentifier: resp[3]
+		dtcCount: ((resp[4] as U16) << 8u16) | (resp[5] as U16)
+	})
+}
+
+/// Decodes a `0x59 0x02` or `0x59 0x0A` DTC record list into `out`, returning record count.
+@Inline
+pub fun DecodeReadDtcRecordsResponse(
+	resp: Slice[U8],
+	expectedSubFunc: U8,
+	var out: Array[UdsDtcRecord, 32],
+) -> I64 ! UdsError {
+	if resp.Len() == 3 && resp[0] == SID_NEGATIVE_RESPONSE {
+		return .Err(MakeNrcError(resp[2], NrcName(resp[2])))
+	}
+	if resp.Len() < 3 || resp[0] != SID_READ_DTC_INFO + 0x40u8 || resp[1] != expectedSubFunc {
+		return .Err(MakeUdsError(.InvalidFormat, "invalid ReadDTCInformation list response"))
+	}
+	let rem = resp.Len() - 3
+	if rem % 4 != 0 {
+		return .Err(MakeUdsError(.InvalidFormat, "UDS DTC record list length not divisible by 4"))
+	}
+	let count = rem / 4
+	if count > 32 {
+		return .Err(MakeUdsError(.BufferTooSmall, "UDS DTC record list exceeds 32-entry buffer"))
+	}
+	var i: I64 = 0
+	for i < count {
+		let off = 3 + i * 4
+		let dtc = ((resp[off] as U32) << 16u32) | ((resp[off + 1] as U32) << 8u32) | (resp[off + 2] as U32)
+		out[i] = UdsDtcRecord{ dtc: dtc; status: resp[off + 3] }
+		i += 1
+	}
+	.Ok(count)
+}
+
+/// Encodes a `0x3E` TesterPresent request (`suppressPosRsp = true` sets `0x80`).
+pub fun EncodeTesterPresent(
+	policy: DiagnosticPolicy,
+	suppressPosRsp: Bool,
+	var dst: Array[U8, 4608],
+) -> I64 ! UdsError {
+	match policy.CheckService(SID_TESTER_PRESENT, 0u8) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(e)
+	}
+	dst[0] = SID_TESTER_PRESENT
+	dst[1] = if suppressPosRsp {
+		UDS_SUPPRESS_POS_RSP_BIT
+	} else {
+		0x00u8
+	}
+	.Ok(2)
+}
+
+/// Decodes a `0x7E` TesterPresent positive response.
+pub fun DecodeTesterPresentResponse(resp: Slice[U8]) -> Unit ! UdsError {
+	if resp.Len() == 3 && resp[0] == SID_NEGATIVE_RESPONSE {
+		return .Err(MakeNrcError(resp[2], NrcName(resp[2])))
+	}
+	if resp.Len() != 2 || resp[0] != SID_TESTER_PRESENT + 0x40u8 || resp[1] != 0x00u8 {
+		return .Err(MakeUdsError(.InvalidFormat, "invalid TesterPresent positive response"))
+	}
+	.Ok({})
+}
+
+/// Encodes a `0x14` ClearDiagnosticInformation request (requires `policy.allowClearDtc == true`).
+pub fun EncodeClearDiagnosticInfo(
+	policy: DiagnosticPolicy,
+	groupOfDtc: U32,
+	var dst: Array[U8, 4608],
+) -> I64 ! UdsError {
+	if groupOfDtc > 0xFFFFFFu32 {
+		return .Err(MakeUdsError(.InvalidFormat, "groupOfDTC must fit in 24 bits"))
+	}
+	match policy.CheckService(SID_CLEAR_DIAGNOSTIC_INFO, 0u8) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(e)
+	}
+	dst[0] = SID_CLEAR_DIAGNOSTIC_INFO
+	dst[1] = ((groupOfDtc >> 16u32) & 0xFFu32) as U8
+	dst[2] = ((groupOfDtc >> 8u32) & 0xFFu32) as U8
+	dst[3] = (groupOfDtc & 0xFFu32) as U8
+	.Ok(4)
+}
+
+/// Decodes a `0x54` ClearDiagnosticInformation positive response.
+pub fun DecodeClearDiagnosticInfoResponse(resp: Slice[U8]) -> Unit ! UdsError {
+	if resp.Len() == 3 && resp[0] == SID_NEGATIVE_RESPONSE {
+		return .Err(MakeNrcError(resp[2], NrcName(resp[2])))
+	}
+	if resp.Len() != 1 || resp[0] != SID_CLEAR_DIAGNOSTIC_INFO + 0x40u8 {
+		return .Err(MakeUdsError(.InvalidFormat, "invalid ClearDiagnosticInformation positive response"))
+	}
+	.Ok({})
+}
+
+/// Encodes a `0x2E` WriteDataByIdentifier request (requires `policy.allowWriteDid == true`).
+pub fun EncodeWriteDataById(
+	policy: DiagnosticPolicy,
+	did: U16,
+	value: Slice[U8],
+	var dst: Array[U8, 4608],
+) -> I64 ! UdsError {
+	match policy.CheckService(SID_WRITE_DATA_BY_ID, 0u8) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(e)
+	}
+	if value.Len() == 0 || 3 + value.Len() > ISOTP_MAX_STORAGE_LEN {
+		return .Err(MakeUdsError(.PayloadTooLong, "WriteDataByIdentifier value empty or too long"))
+	}
+	dst[0] = SID_WRITE_DATA_BY_ID
+	dst[1] = ((did >> 8u16) & 0xFFu16) as U8
+	dst[2] = (did & 0xFFu16) as U8
+	var i: I64 = 0
+	for i < value.Len() {
+		dst[3 + i] = value[i]
+		i += 1
+	}
+	.Ok(3 + value.Len())
+}

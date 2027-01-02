@@ -57,11 +57,14 @@ jobs:
 
       - name: Type check
         run: |
-          lin check --deny-warnings .
+          lin check --deny-warnings --include-tests .
           lin check --bare --deny-warnings .
 
       - name: Run tests
         run: lin test --no-cache -v .
+
+      - name: Run tests (opt speed)
+        run: lin test --no-cache --opt speed .
 
       - name: Run tests with race detector
         if: runner.os == 'Linux'
@@ -156,8 +159,6 @@ jobs:
           python3 - <<'PY'
           import pathlib, sys
           ALLOWLIST = {
-              "src/isotp.lin": 768,
-              "src/uds.lin": 932,
               "src/uds_test.lin": 813,
           }
           bad = []

@@ -1,0 +1,359 @@
+//! `@NoGC` ISO-TP (ISO 15765-2) TX/RX frame state machine methods for `IsoTpEndpoint`.
+
+@file:NoGC
+
+import can
+
+def IsoTpEndpoint {
+	/// Returns the next CAN/CAN-FD frame ready for transmission at `nowMs`, if any.
+	pub fun PollTx(var self, nowMs: U64) -> Option[can.CanFrame] {
+		// Priority 1: transmit any queued Flow Control frame for active RX
+		if self.pendingFc {
+			self.pendingFc = false
+			match EncodeFlowControlFrame(
+				self.cfg.txId,
+				self.cfg.extended,
+				self.cfg.fd,
+				self.pendingFcStatus,
+				self.pendingFcBs,
+				self.pendingFcStMin,
+				self.cfg.padFrames,
+				self.cfg.padByte,
+			) {
+				.Ok(fr) => return .Some(fr)
+				.Err(_) => return .None
+			}
+		}
+
+		// Priority 2: emit initial SF or FF for queued TX message
+		if self.txState == .PendingInitial {
+			var data: Array[U8, 64] = Array.Zero()
+			let maxSf = MaxSingleFramePayload(self.cfg.fd, self.cfg.txDl)
+			if self.txLen <= maxSf {
+				// Single Frame (SF)
+				var hdrLen: I64 = 1
+				if self.txLen <= 7 {
+					data[0] = (PCI_SF << 4u8) | (self.txLen as U8)
+				} else {
+					// CAN-FD extended SF (byte 0 = 0x00, byte 1 = SF_DL)
+					data[0] = 0x00u8
+					data[1] = self.txLen as U8
+					hdrLen = 2
+				}
+				let frameLen = RoundUpFrameLen(hdrLen + self.txLen, self.cfg.fd, self.cfg.txDl, self.cfg.padFrames)
+				if self.cfg.padFrames {
+					var p = hdrLen + self.txLen
+					for p < frameLen as I64 {
+						data[p] = self.cfg.padByte
+						p += 1
+					}
+				}
+				var k: I64 = 0
+				for k < self.txLen {
+					data[hdrLen + k] = self.txBuf[k]
+					k += 1
+				}
+				self.txOffset = self.txLen
+				self.txState = .Idle
+				return .Some(can.CanFrame{
+					id: self.cfg.txId
+					extended: self.cfg.extended
+					fd: self.cfg.fd
+					len: frameLen
+					data: data
+				})
+			}
+
+			// First Frame (FF): standard 12-bit (<= 4095) or 32-bit extended (> 4095)
+			let dl = self.cfg.txDl as I64
+			var hdrLen: I64 = 2
+			if self.txLen <= 4095 {
+				data[0] = (PCI_FF << 4u8) | (((self.txLen >> 8) & 0x0F) as U8)
+				data[1] = (self.txLen & 0xFF) as U8
+			} else {
+				let u32Len = self.txLen as U32
+				data[0] = PCI_FF << 4u8
+				data[1] = 0x00u8
+				data[2] = ((u32Len >> 24u32) & 0xFFu32) as U8
+				data[3] = ((u32Len >> 16u32) & 0xFFu32) as U8
+				data[4] = ((u32Len >> 8u32) & 0xFFu32) as U8
+				data[5] = (u32Len & 0xFFu32) as U8
+				hdrLen = 6
+			}
+			let firstChunk = dl - hdrLen
+			var k: I64 = 0
+			for k < firstChunk && k < self.txLen {
+				data[hdrLen + k] = self.txBuf[k]
+				k += 1
+			}
+			self.txOffset = k
+			self.txSn = 1u8
+			self.txWaitCount = 0u8
+			self.txDeadlineMs = nowMs + self.cfg.nBsTimeoutMs
+			self.txState = .WaitFc
+			return .Some(can.CanFrame{
+				id: self.cfg.txId
+				extended: self.cfg.extended
+				fd: self.cfg.fd
+				len: self.cfg.txDl
+				data: data
+			})
+		}
+
+		// Priority 3: emit Consecutive Frame (CF) when STmin has elapsed
+		if self.txState == .SendingCf {
+			if nowMs < self.txNextSendMs {
+				return .None
+			}
+			var data: Array[U8, 64] = Array.Zero()
+			data[0] = (PCI_CF << 4u8) | (self.txSn & 0x0Fu8)
+			let maxChunk = self.cfg.txDl as I64 - 1
+			let rem = self.txLen - self.txOffset
+			let take = if rem < maxChunk { rem } else { maxChunk }
+			var k: I64 = 0
+			for k < take {
+				data[1 + k] = self.txBuf[self.txOffset + k]
+				k += 1
+			}
+			let frameLen = RoundUpFrameLen(1 + take, self.cfg.fd, self.cfg.txDl, self.cfg.padFrames)
+			if self.cfg.padFrames {
+				var p = 1 + take
+				for p < frameLen as I64 {
+					data[p] = self.cfg.padByte
+					p += 1
+				}
+			}
+			self.txOffset += take
+			self.txSn = self.txSn + 1u8 & 0x0Fu8
+			self.txNextSendMs = nowMs + self.txStMinMs
+
+			if self.txOffset >= self.txLen {
+				self.txState = .Idle
+			} else if self.txBlockSize > 0u8 {
+				if self.txBlockRem > 0u8 {
+					self.txBlockRem -= 1u8
+				}
+				if self.txBlockRem == 0u8 {
+					self.txState = .WaitFc
+					self.txWaitCount = 0u8
+					self.txDeadlineMs = nowMs + self.cfg.nBsTimeoutMs
+				}
+			}
+			return .Some(can.CanFrame{
+				id: self.cfg.txId
+				extended: self.cfg.extended
+				fd: self.cfg.fd
+				len: frameLen
+				data: data
+			})
+		}
+
+		.None
+	}
+
+	/// Feeds an incoming `can.CanFrame` into the ISO-TP state machine.
+	/// Frames not matching `(cfg.rxId, cfg.extended)` are ignored and return `.Ok(.None)`.
+	pub fun OnCanFrame(var self, frame: can.CanFrame, nowMs: U64) -> IsoTpEvent ! UdsError {
+		if frame.id != self.cfg.rxId || frame.extended != self.cfg.extended {
+			return .Ok(.None)
+		}
+		if frame.len == 0u8 || !can.IsValidFrameLen(frame.len, frame.fd) {
+			return .Err(MakeUdsError(.InvalidCanFrame, "invalid ISO-TP CAN frame length"))
+		}
+		let fLen = frame.len as I64
+		let pciByte = frame.data[0]
+		let pciType = (pciByte >> 4u8) & 0x0Fu8
+
+		if pciType == PCI_SF {
+			let low = (pciByte & 0x0Fu8) as I64
+			var sfLen: I64 = 0
+			var dataOff: I64 = 1
+			if low > 0 {
+				if fLen > 8 {
+					return .Err(MakeUdsError(.InvalidPci, "CAN-FD SF with len > 8 must use 2-byte SF_DL escape"))
+				}
+				sfLen = low
+				dataOff = 1
+			} else {
+				// CAN-FD extended SF: byte 0 == 0x00, byte 1 == SF_DL (must be >= 8 or valid FD len)
+				if fLen <= 8 || fLen < 2 {
+					return .Err(MakeUdsError(.InvalidPci, "zero-length Single Frame on classic CAN"))
+				}
+				sfLen = frame.data[1] as I64
+				dataOff = 2
+				if sfLen < 8 {
+					return .Err(MakeUdsError(.InvalidPci, "CAN-FD extended SF_DL must be >= 8"))
+				}
+			}
+			if sfLen <= 0 || dataOff + sfLen > fLen {
+				return .Err(MakeUdsError(.InvalidPci, "Single Frame SF_DL exceeds CAN frame payload"))
+			}
+			if sfLen > self.cfg.maxBufferLen {
+				return .Err(MakeUdsError(.PayloadTooLong, "Single Frame payload exceeds maxBufferLen"))
+			}
+			var i: I64 = 0
+			for i < sfLen {
+				self.rxBuf[i] = frame.data[dataOff + i]
+				i += 1
+			}
+			self.rxExpectedLen = sfLen
+			self.rxReceivedLen = sfLen
+			self.rxState = .Complete
+			return .Ok(.RxComplete(sfLen))
+		}
+
+		if pciType == PCI_FF {
+			if fLen < 8 {
+				return .Err(MakeUdsError(.InvalidPci, "First Frame must be at least 8 bytes"))
+			}
+			let dl12 = (((pciByte & 0x0Fu8) as I64) << 8) | (frame.data[1] as I64)
+			var totalLen: I64 = 0
+			var dataOff: I64 = 2
+			if dl12 != 0 {
+				totalLen = dl12
+				dataOff = 2
+			} else {
+				// 32-bit extended FF_DL in bytes 2..5 (big-endian)
+				let extLen = ((frame.data[2] as U32) << 24u32) | ((frame.data[3] as U32) << 16u32) |
+					((frame.data[4] as U32) << 8u32) | (frame.data[5] as U32)
+				if extLen <= 4095u32 {
+					return .Err(MakeUdsError(.InvalidPci, "32-bit extended First Frame length must exceed 4095"))
+				}
+				if extLen > self.cfg.maxBufferLen as U32 {
+					self.rxState = .Idle
+					self.pendingFc = true
+					self.pendingFcStatus = FC_OVERFLOW
+					self.pendingFcBs = 0u8
+					self.pendingFcStMin = 0u8
+					return .Err(MakeUdsError(.PayloadTooLong, "extended First Frame length exceeds maxBufferLen"))
+				}
+				totalLen = extLen as I64
+				dataOff = 6
+			}
+			let minMulti = if fLen <= 8 { 8 } else { fLen - 1 }
+			if totalLen < minMulti {
+				return .Err(MakeUdsError(.InvalidPci, "First Frame total length fits in a Single Frame"))
+			}
+			if totalLen > self.cfg.maxBufferLen {
+				self.rxState = .Idle
+				self.pendingFc = true
+				self.pendingFcStatus = FC_OVERFLOW
+				self.pendingFcBs = 0u8
+				self.pendingFcStMin = 0u8
+				return .Err(MakeUdsError(.PayloadTooLong, "First Frame total length exceeds maxBufferLen"))
+			}
+			let firstBytes = fLen - dataOff
+			let copyLen = if firstBytes < totalLen {
+				firstBytes
+			} else {
+				totalLen
+			}
+			var i: I64 = 0
+			for i < copyLen {
+				self.rxBuf[i] = frame.data[dataOff + i]
+				i += 1
+			}
+			self.rxExpectedLen = totalLen
+			self.rxReceivedLen = copyLen
+			self.rxNextSn = 1u8
+			self.rxBlockCount = 0u8
+			self.rxDeadlineMs = nowMs + self.cfg.nCrTimeoutMs
+			self.rxState = .ReceivingCf
+			self.pendingFc = true
+			self.pendingFcStatus = FC_CTS
+			self.pendingFcBs = self.cfg.rxBlockSize
+			self.pendingFcStMin = self.cfg.rxStMin
+			return .Ok(.NeedPollTx)
+		}
+
+		if pciType == PCI_CF {
+			if self.rxState != .ReceivingCf {
+				return .Err(MakeUdsError(.InvalidState, "unexpected Consecutive Frame with no active RX"))
+			}
+			if nowMs > self.rxDeadlineMs {
+				self.rxState = .Idle
+				self.rxExpectedLen = 0
+				self.rxReceivedLen = 0
+				return .Err(MakeUdsError(.Timeout, "ISO-TP N_Cr timeout exceeded"))
+			}
+			let sn = pciByte & 0x0Fu8
+			if sn != self.rxNextSn {
+				self.rxState = .Idle
+				self.rxExpectedLen = 0
+				self.rxReceivedLen = 0
+				return .Err(MakeUdsError(.SequenceMismatch, "ISO-TP Consecutive Frame mod-16 sequence mismatch"))
+			}
+			let rem = self.rxExpectedLen - self.rxReceivedLen
+			let avail = fLen - 1
+			let take = if rem < avail { rem } else { avail }
+			var i: I64 = 0
+			for i < take {
+				self.rxBuf[self.rxReceivedLen + i] = frame.data[1 + i]
+				i += 1
+			}
+			self.rxReceivedLen += take
+			self.rxNextSn = self.rxNextSn + 1u8 & 0x0Fu8
+			self.rxDeadlineMs = nowMs + self.cfg.nCrTimeoutMs
+
+			if self.rxReceivedLen >= self.rxExpectedLen {
+				self.rxState = .Complete
+				return .Ok(.RxComplete(self.rxExpectedLen))
+			}
+			if self.cfg.rxBlockSize > 0u8 {
+				self.rxBlockCount += 1u8
+				if self.rxBlockCount >= self.cfg.rxBlockSize {
+					self.rxBlockCount = 0u8
+					self.pendingFc = true
+					self.pendingFcStatus = FC_CTS
+					self.pendingFcBs = self.cfg.rxBlockSize
+					self.pendingFcStMin = self.cfg.rxStMin
+					return .Ok(.NeedPollTx)
+				}
+			}
+			return .Ok(.None)
+		}
+
+		if pciType == PCI_FC {
+			if fLen < 3 {
+				return .Err(MakeUdsError(.InvalidPci, "Flow Control frame shorter than 3 bytes"))
+			}
+			if self.txState != .WaitFc {
+				// Per ISO 15765-2, unexpected FC frames are ignored when not awaiting FC
+				return .Ok(.None)
+			}
+			let fs = pciByte & 0x0Fu8
+			if fs == FC_CTS {
+				self.txBlockSize = frame.data[1]
+				self.txBlockRem = frame.data[1]
+				self.txStMinMs = StMinToDelayMs(frame.data[2])
+				self.txNextSendMs = nowMs
+				self.txWaitCount = 0u8
+				self.txState = .SendingCf
+				return .Ok(.NeedPollTx)
+			}
+			if fs == FC_WAIT {
+				self.txWaitCount += 1u8
+				if self.txWaitCount > self.cfg.maxWaitFrames {
+					self.txState = .Idle
+					self.txLen = 0
+					self.txOffset = 0
+					return .Err(MakeUdsError(.FlowControlWaitExceeded, "ISO-TP FC.Wait limit exceeded"))
+				}
+				self.txDeadlineMs = nowMs + self.cfg.nBsTimeoutMs
+				return .Ok(.None)
+			}
+			if fs == FC_OVERFLOW {
+				self.txState = .Idle
+				self.txLen = 0
+				self.txOffset = 0
+				return .Err(MakeUdsError(.FlowControlOverflow, "ISO-TP receiver reported Flow Control Overflow"))
+			}
+			self.txState = .Idle
+			self.txLen = 0
+			self.txOffset = 0
+			return .Err(MakeUdsError(.InvalidPci, "unknown ISO-TP Flow Control status nibble"))
+		}
+
+		.Err(MakeUdsError(.InvalidPci, "unknown ISO-TP PCI type nibble"))
+	}
+}

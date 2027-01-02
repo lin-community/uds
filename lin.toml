@@ -1,6 +1,6 @@
 [package]
 name = "uds"
-version = "0.1.2"
+version = "0.1.3"
 lin = ">=0.22.0"
 entry = "src"
 description = "Zero-GC pure-Lin bare-metal ISO-TP (ISO 15765-2), UDS (ISO 14229-1) with read-only safety policy lock, and OBD-II (SAE J1979) codec over can."
